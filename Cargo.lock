@@ -5517,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "seex"
-version = "7.1.0"
+version = "7.1.1"
 dependencies = [
  "arboard",
  "cfb",

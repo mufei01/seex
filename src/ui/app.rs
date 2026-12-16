@@ -1270,27 +1270,6 @@ impl SeexUi {
         self.run_update_check(true);
     }
 
-    /// The "auto update" button: when the last check found a newer release it
-    /// downloads and installs it on this click; otherwise it only checks for
-    /// updates — the install stays a separate, manual click.
-    pub fn start_auto_update(&self) {
-        let newer =
-            self.update_state
-                .lock()
-                .map(|state| {
-                    !state.updating
-                        && state.latest_version.as_deref().is_some_and(|version| {
-                            version_is_newer(version, env!("CARGO_PKG_VERSION"))
-                        })
-                })
-                .unwrap_or(false);
-        if newer {
-            spawn_update_install(Arc::clone(&self.update_state));
-        } else {
-            self.start_update_check();
-        }
-    }
-
     /// The check itself. A background one keeps quiet when it cannot reach
     /// GitHub: an error the user never asked for, on a page they never opened,
     /// is worse than no answer at all.
