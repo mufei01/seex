@@ -10,6 +10,7 @@
 use gpui::*;
 use gpui_component::scroll::ScrollableElement;
 
+use crate::part_metadata::PartMetadataStatus;
 use crate::ui::app::{
     FileDialogKind, HintArea, InputSlot, ManualImportStatus, Page, SeexUi, copy_to_clipboard,
     first_line,
@@ -298,6 +299,14 @@ impl SeexUi {
     /// The matched list, filling the remaining height, with its toolbar above
     /// and the BOM path/language row always visible underneath.
     fn matched_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Keep the brief part info (name, category, package, parameters) in
+        // step with the matched list; it is fetched in the background.
+        self.ensure_part_metadata();
+        let part_info = self
+            .part_metadata
+            .lock()
+            .map(|state| state.entries.clone())
+            .unwrap_or_default();
         let (items, bom_running, bom_result, bom_language) = self
             .state
             .lock()
@@ -462,6 +471,81 @@ impl SeexUi {
             )));
         } else {
             for (index, item) in items.iter().enumerate() {
+                let metadata = part_info.get(&item.lcsc_id);
+                let summary = match metadata {
+                    Some(PartMetadataStatus::Ready(summary)) => Some(summary),
+                    _ => None,
+                };
+
+                let mut title_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::primary())
+                            .child(item.lcsc_id.clone()),
+                    );
+                if let Some(summary) = summary {
+                    if !summary.name.trim().is_empty() {
+                        title_row = title_row.child(
+                            div()
+                                .text_size(px(BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_color())
+                                .child(summary.name.clone()),
+                        );
+                    }
+                }
+                let mut left = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(2.0))
+                    .child(title_row);
+
+                match metadata {
+                    Some(PartMetadataStatus::Ready(summary)) => {
+                        let facts = summary.facts_line(locale::lang());
+                        if !facts.is_empty() {
+                            left = left.child(components::hint(
+                                div()
+                                    .id(format!("matched-facts-{index}"))
+                                    .text_size(px(SMALL))
+                                    .text_color(theme::muted())
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(facts.clone()),
+                                facts,
+                                HintArea::StatusBar,
+                                cx,
+                            ));
+                        }
+                    }
+                    Some(PartMetadataStatus::Failed(_)) => {
+                        left = left.child(
+                            div()
+                                .text_size(px(SMALL))
+                                .text_color(theme::muted())
+                                .child(locale::t("Details unavailable", "暂未获取到名称与参数")),
+                        );
+                    }
+                    _ => {
+                        left = left.child(
+                            div()
+                                .text_size(px(SMALL))
+                                .text_color(theme::muted())
+                                .child(locale::t("Loading details...", "正在获取名称与参数...")),
+                        );
+                    }
+                }
+
                 list = list.child(
                     div().mb(px(6.0)).child(components::row_frame(
                         div()
@@ -471,16 +555,11 @@ impl SeexUi {
                             .justify_between()
                             .w_full()
                             .gap(px(12.0))
-                            .child(
-                                div()
-                                    .text_size(px(BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::primary())
-                                    .child(item.lcsc_id.clone()),
-                            )
+                            .child(left)
                             .child(
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
@@ -550,6 +629,23 @@ impl SeexUi {
                     locale::t(
                         "Choose where the BOM file is saved",
                         "选择 BOM 文件的保存位置",
+                    ),
+                    HintArea::StatusBar,
+                    cx,
+                ))
+                .child(components::hint(
+                    components::button(
+                        "open-bom-folder",
+                        locale::t("Open folder", "打开目录"),
+                        true,
+                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            let value = this.input_value(InputSlot::MatchedPath, cx);
+                            this.open_path_box(&value, true, cx);
+                        }),
+                    ),
+                    locale::t(
+                        "Open the folder containing the BOM path entered in the box",
+                        "在文件管理器中打开 BOM 路径框中输入的文件所在目录",
                     ),
                     HintArea::StatusBar,
                     cx,

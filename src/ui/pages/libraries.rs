@@ -15,7 +15,7 @@ use gpui_component::scroll::ScrollableElement;
 use crate::altium::merge;
 use crate::kicad::KiPad;
 use crate::library_view::{self, FootprintEntry};
-use crate::ui::app::{FileDialogKind, InputSlot, LibraryAction, ParamRowInputs, SeexUi};
+use crate::ui::app::{FileDialogKind, HintArea, InputSlot, LibraryAction, ParamRowInputs, SeexUi};
 use crate::ui::{components, locale, preview, theme};
 
 const BODY: f32 = 20.0;
@@ -797,6 +797,7 @@ impl SeexUi {
         } else {
             path.to_string()
         };
+        let open_path = path.to_string();
         div()
             .flex()
             .flex_row()
@@ -852,6 +853,22 @@ impl SeexUi {
                     this.start_file_dialog(kind, cx);
                     cx.notify();
                 }),
+            ))
+            .child(components::hint(
+                components::button(
+                    format!("open-{button_id}-folder"),
+                    locale::t("Open folder", "打开目录"),
+                    true,
+                    cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        this.open_path_box(&open_path, true, cx);
+                    }),
+                ),
+                locale::t(
+                    "Open the folder containing the library file entered in the box",
+                    "在文件管理器中打开路径框中输入的库文件所在目录",
+                ),
+                HintArea::StatusBar,
+                cx,
             ))
     }
 

@@ -42,6 +42,9 @@ impl Default for AppConfig {
 pub struct MonitorConfig {
     pub matched_save_path: String,
     pub bom_language: String,
+    /// Folder the Models page saves downloaded STEP models into; empty keeps
+    /// the default folder for a config written before this setting existed.
+    pub model_download_path: String,
 }
 
 impl Default for MonitorConfig {
@@ -49,6 +52,7 @@ impl Default for MonitorConfig {
         Self {
             matched_save_path: String::new(),
             bom_language: "chinese".to_string(),
+            model_download_path: String::new(),
         }
     }
 }

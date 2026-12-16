@@ -20,7 +20,9 @@ use gpui_component::scroll::{ScrollableElement, ScrollbarMode};
 use gpui_component::{InteractiveElementExt as _, Root, Theme as KitTheme, ThemeMode};
 
 use crate::config::{AppConfig, ExportConfig, MonitorConfig};
+use crate::model_download::ModelDownloadState;
 use crate::monitor::{MonitorHandle, MonitorState};
+use crate::part_metadata::PartMetadataState;
 use crate::ui::fonts::FontSlot;
 use crate::ui::locale::{self, Lang};
 use crate::ui::{comic, components, fonts, theme};
@@ -43,6 +45,9 @@ pub enum Page {
     /// The library viewer: the symbols, footprints and 3D models an export
     /// produced, linked into one component each.
     Libraries,
+    /// The standalone LCSC model download page: the collected part numbers,
+    /// each checked for an EasyEDA 3D model.
+    Models,
 }
 
 /// Every text box the pages own, created the first time a page asks for it.
@@ -73,6 +78,8 @@ pub enum InputSlot {
     AltiumComment,
     /// The description box of the Altium device editor.
     AltiumDescription,
+    /// The folder the Models page saves downloaded STEP files into.
+    ModelPath,
 }
 
 /// The two text boxes of one parameter row in the custom-parameter editor,
@@ -170,6 +177,8 @@ pub enum FileDialogKind {
     PickSchLibFile,
     /// The footprint library file the viewer matches against.
     PickFootprintLibFile,
+    /// The folder the Models page downloads STEP files into.
+    PickModelFolder,
 }
 
 impl FileDialogKind {
@@ -287,6 +296,10 @@ pub enum HintArea {
 
 pub struct SeexUi {
     pub state: Arc<Mutex<MonitorState>>,
+    /// Check and download state of the Models page, shared with its workers.
+    pub model_download: Arc<Mutex<ModelDownloadState>>,
+    /// Brief name / category / package / parameter cache for matched parts.
+    pub part_metadata: Arc<Mutex<PartMetadataState>>,
     _monitor: MonitorHandle,
     /// The donation code — one image covering both payment apps — decoded once
     /// from the embedded PNG.
@@ -697,6 +710,8 @@ impl SeexUi {
 
         Self {
             state,
+            model_download: Arc::new(Mutex::new(ModelDownloadState::default())),
+            part_metadata: Arc::new(Mutex::new(PartMetadataState::default())),
             _monitor: monitor,
             donation_code,
             donation_aspect,
@@ -1112,6 +1127,10 @@ impl SeexUi {
                 locale::t("Description", "描述"),
                 self.altium_edit_description.clone(),
             ),
+            InputSlot::ModelPath => (
+                locale::t("Model download folder", "模型下载目录"),
+                field(|state| state.model_download_path.clone()),
+            ),
         }
     }
 
@@ -1182,6 +1201,11 @@ impl SeexUi {
             InputSlot::FontSearch => {
                 cx.notify();
                 return;
+            }
+            InputSlot::ModelPath => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.set_model_download_path(value);
+                }
             }
             InputSlot::CustomDesignator => {
                 if let Ok(mut state) = self.state.lock() {
@@ -1373,7 +1397,8 @@ impl SeexUi {
                 }
                 FileDialogKind::PickFolder
                 | FileDialogKind::PickCadenceFolder(_)
-                | FileDialogKind::PickCadenceRoot => dialog.pick_folder(),
+                | FileDialogKind::PickCadenceRoot
+                | FileDialogKind::PickModelFolder => dialog.pick_folder(),
                 FileDialogKind::PickOlb => {
                     if let Some(name) = name {
                         dialog = dialog.set_file_name(name);
@@ -1405,6 +1430,7 @@ impl SeexUi {
             FileDialogKind::PickCadenceFolder(field) => Some(field.input_slot()),
             FileDialogKind::PickOlb => Some(InputSlot::CadenceOlb),
             FileDialogKind::PickCadenceRoot => Some(InputSlot::CadenceRoot),
+            FileDialogKind::PickModelFolder => Some(InputSlot::ModelPath),
             FileDialogKind::PickSchLibFile | FileDialogKind::PickFootprintLibFile => None,
         }
     }
@@ -1420,6 +1446,7 @@ impl SeexUi {
             FileDialogKind::PickCadenceFolder(field) => field.value(&state),
             FileDialogKind::PickOlb => PathField::Symbols.value(&state),
             FileDialogKind::PickCadenceRoot => state.export_cadence_root.clone(),
+            FileDialogKind::PickModelFolder => state.model_download_path.clone(),
             // The library dialogs open where the picked libraries sit. Give
             // start_at the file path itself: it takes the parent folder and
             // fills the name in.
@@ -1492,6 +1519,10 @@ impl SeexUi {
                                 Err(error) => bind_error = Some(Some(error.to_string())),
                             }
                         }
+                        FileDialogKind::PickModelFolder => {
+                            state.set_model_download_path(path);
+                            refreshed.push(InputSlot::ModelPath);
+                        }
                         FileDialogKind::PickSchLibFile => {
                             // The viewer loads the picked schematic library; the
                             // read runs after the lock below.
@@ -1537,6 +1568,45 @@ impl SeexUi {
     pub fn show_toast_info(&mut self, message: impl Into<String>) {
         self.toast_state.message = Some(ToastMessage::Info(message.into()));
         self.toast_state.show_until = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    /// Opens the folder the path box currently holds in the desktop's file
+    /// manager. `file_field` is true for boxes that hold a file (a BOM CSV, a
+    /// library file): the folder containing that file opens instead. A missing
+    /// or empty path is reported in the status bar.
+    pub(crate) fn open_path_box(&mut self, value: &str, file_field: bool, cx: &mut Context<Self>) {
+        if let Err(error) = crate::ui::files::open_path_box_directory(value, file_field) {
+            let message = if error.is_empty() {
+                locale::t("Enter a path first", "请先在路径框中输入路径").to_string()
+            } else {
+                match locale::lang() {
+                    Lang::En => format!("Folder not found: {error}"),
+                    Lang::Zh => format!("目录不存在：{error}"),
+                }
+            };
+            self.show_toast_error(message);
+            cx.notify();
+        }
+    }
+
+    /// Keeps the brief part-info cache in step with the collected part
+    /// numbers, and starts the one metadata worker when there is something
+    /// new to fetch. Called while a page that shows the matched parts is drawn.
+    pub(crate) fn ensure_part_metadata(&mut self) {
+        let ids = match self.state.lock() {
+            Ok(state) => state.get_unique_ids(),
+            Err(_) => return,
+        };
+        let start = match self.part_metadata.lock() {
+            Ok(mut metadata) => {
+                metadata.sync(&ids);
+                metadata.enqueue_pending(&ids)
+            }
+            Err(_) => return,
+        };
+        if start {
+            crate::part_metadata::spawn_metadata_worker(Arc::clone(&self.part_metadata));
+        }
     }
 
     pub fn mark_config_dirty(&mut self) {
@@ -1627,6 +1697,11 @@ impl SeexUi {
             (InputSlot::AltiumDesignator, "e.g. R?", "例如 R?"),
             (InputSlot::AltiumComment, "Comment", "注释"),
             (InputSlot::AltiumDescription, "Description", "描述"),
+            (
+                InputSlot::ModelPath,
+                "Model download folder",
+                "模型下载目录",
+            ),
         ] {
             if let Some(entity) = self.inputs.get(&slot).cloned() {
                 entity.update(cx, |state, cx| {
@@ -1819,6 +1894,7 @@ impl SeexUi {
                     .child(self.nav_item(Page::Monitor, locale::t("Collect", "收集"), cx))
                     .child(self.nav_item(Page::Export, locale::t("Export", "导出"), cx))
                     .child(self.nav_item(Page::Libraries, locale::t("Libraries", "库查看"), cx))
+                    .child(self.nav_item(Page::Models, locale::t("3D models", "模型下载"), cx))
                     .child(self.nav_item(Page::Settings, locale::t("Settings", "设置"), cx)),
             )
             .child(components::hint(
@@ -1877,6 +1953,7 @@ impl SeexUi {
             Page::Monitor => self.monitor_page(window, cx),
             Page::Export => self.export_page(window, cx),
             Page::Libraries => self.libraries_page(window, cx),
+            Page::Models => self.models_page(window, cx),
             Page::Settings => self.settings_page(window, cx),
         };
 
@@ -2433,6 +2510,11 @@ pub fn apply_config_to_state(config: &AppConfig, state: &mut MonitorState) {
     state.custom_sch_params = config.export.custom_sch_params.clone();
     state.set_matched_save_path(config.monitor.matched_save_path.clone());
     state.set_bom_language(config.monitor.bom_language.clone());
+    // A config written before the Models page existed has no download folder:
+    // keep the default one `MonitorState::new` filled in for it.
+    if !config.monitor.model_download_path.trim().is_empty() {
+        state.set_model_download_path(config.monitor.model_download_path.clone());
+    }
 }
 
 pub fn snapshot_config(
@@ -2478,6 +2560,7 @@ pub fn snapshot_config(
         monitor: MonitorConfig {
             matched_save_path: state.matched_save_path.clone(),
             bom_language: state.bom_language.clone(),
+            model_download_path: state.model_download_path.clone(),
         },
         ui_language: match language {
             Lang::En => "english".to_string(),

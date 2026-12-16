@@ -8,6 +8,7 @@
 pub mod app;
 pub mod comic;
 pub mod components;
+pub mod files;
 pub mod fonts;
 pub mod locale;
 pub mod pages;

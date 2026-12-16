@@ -10,6 +10,7 @@ use gpui::*;
 use gpui_component::scroll::ScrollableElement;
 
 use crate::ui::app::{ColorSlot, FileDialogKind, HintArea, InputSlot, PathField, SeexUi};
+use crate::ui::files::open_folder;
 use crate::ui::locale::Lang;
 use crate::ui::{components, locale, theme};
 
@@ -590,6 +591,24 @@ impl SeexUi {
                     cx.notify();
                 }),
             ));
+            let file_field = field == PathField::Symbols;
+            row = row.child(components::hint(
+                components::button(
+                    format!("open-{id}-folder"),
+                    locale::t("Open folder", "打开目录"),
+                    true,
+                    cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        let value = this.input_value(field.input_slot(), cx);
+                        this.open_path_box(&value, file_field, cx);
+                    }),
+                ),
+                locale::t(
+                    "Open the folder entered in the path box in the file manager",
+                    "在文件管理器中打开路径框中输入的目录",
+                ),
+                HintArea::StatusBar,
+                cx,
+            ));
             body = body.child(row);
             if field == PathField::Symbols {
                 let mut modes = div()
@@ -712,6 +731,23 @@ impl SeexUi {
                             this.start_file_dialog(FileDialogKind::PickCadenceRoot, cx);
                             cx.notify();
                         }),
+                    ))
+                    .child(components::hint(
+                        components::button(
+                            "open-cadence-root-folder",
+                            locale::t("Open folder", "打开目录"),
+                            true,
+                            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                let value = this.input_value(InputSlot::CadenceRoot, cx);
+                                this.open_path_box(&value, false, cx);
+                            }),
+                        ),
+                        locale::t(
+                            "Open the Cadence folder entered in the path box",
+                            "在文件管理器中打开路径框中输入的 Cadence 目录",
+                        ),
+                        HintArea::StatusBar,
+                        cx,
                     )),
             )
             .child(
@@ -1212,6 +1248,23 @@ impl SeexUi {
                                 this.start_file_dialog(FileDialogKind::PickFolder, cx);
                                 cx.notify();
                             }),
+                        ))
+                        .child(components::hint(
+                            components::button(
+                                "open-export-dir",
+                                locale::t("Open folder", "打开目录"),
+                                true,
+                                cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                    let value = this.input_value(InputSlot::ExportPath, cx);
+                                    this.open_path_box(&value, false, cx);
+                                }),
+                            ),
+                            locale::t(
+                                "Open the export directory entered in the path box",
+                                "在文件管理器中打开路径框中输入的导出目录",
+                            ),
+                            HintArea::StatusBar,
+                            cx,
                         )),
                 )
                 .child(scope_row)
@@ -1284,61 +1337,10 @@ impl SeexUi {
     }
 }
 
-/// Opens a folder in the desktop's file manager. Returns the offending path
-/// when it does not exist or the file manager could not be started.
-fn open_folder(path: &str) -> Result<(), String> {
-    let trimmed = path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return Err(path.to_string());
-    }
-    if !std::path::Path::new(trimmed).exists() {
-        return Err(trimmed.to_string());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Explorer does not take forward slashes in a folder argument — it
-        // silently falls back to Documents. Hand it the native backslash path.
-        let native = trimmed.replace('/', "\\");
-        std::process::Command::new("explorer")
-            .arg(&native)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        let _ = trimmed;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::failure_reason;
-    use super::open_folder;
     use super::symbol_library;
-
-    #[test]
-    fn opening_a_missing_folder_names_the_missing_path() {
-        let missing = "Z:/seex-does-not-exist/definitely-missing";
-        assert_eq!(open_folder(missing), Err(missing.to_string()));
-    }
 
     #[test]
     fn a_symbol_folder_stands_for_the_default_library_in_it() {

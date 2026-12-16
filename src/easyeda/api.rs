@@ -154,7 +154,9 @@ impl EasyedaApi {
         Err(last_error.expect("retry loop should preserve the last error"))
     }
 
-    async fn get_component_data_once(&self, lcsc_id: &str) -> Result<ComponentData> {
+    /// One lookup attempt without the retry loop. The Models page uses this
+    /// from its serial queue so it can pace every request itself.
+    pub(crate) async fn get_component_data_once(&self, lcsc_id: &str) -> Result<ComponentData> {
         wait_for_request_slot(
             &self.component_gate,
             Duration::from_millis(COMPONENT_REQUEST_INTERVAL_MS),

@@ -93,6 +93,8 @@ pub struct MonitorState {
     pub custom_sch_params: CustomSchParams,
     pub matched_save_path: String,
     pub bom_language: String,
+    /// Folder the Models page saves downloaded STEP models into.
+    pub model_download_path: String,
     pub bom_running: bool,
     pub bom_last_result: Option<String>,
 }
@@ -139,6 +141,7 @@ impl MonitorState {
             custom_sch_params: CustomSchParams::default(),
             matched_save_path: default_save_path("matched.csv"),
             bom_language: "chinese".to_string(),
+            model_download_path: default_save_path("models"),
             bom_running: false,
             bom_last_result: None,
         }
@@ -483,6 +486,13 @@ impl MonitorState {
         } else {
             normalize_path_string(trimmed)
         };
+    }
+
+    /// The folder the model download page saves into. Unlike the BOM file path
+    /// an empty value is kept: the page asks for a folder before downloading.
+    pub fn set_model_download_path(&mut self, path: String) {
+        let trimmed = path.trim().trim_matches('"').trim();
+        self.model_download_path = normalize_path_string(trimmed);
     }
 
     pub fn set_bom_language(&mut self, language: String) {
