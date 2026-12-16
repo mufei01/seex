@@ -1,6 +1,6 @@
 [package]
 name = "seex"
-version = "7.0.1"
+version = "7.1.0"
 edition = "2024"
 description = "A clipboard event tracker and EDA library exporter."
 license-file = "LICENSE"
@@ -22,6 +22,7 @@ dark-light = "3.0.0"
 directories = "6.0.0"
 earcutr = "0.5.0"
 encoding_rs = "0.8.44"
+flate2 = "1"
 futures-util = "0.3.34"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 log = "0.4.35"

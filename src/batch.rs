@@ -21,6 +21,7 @@ use crate::altium::workflow::{
     build_schlib_component_from_detail_with_color, export_pcblib, export_schlib_with_options,
     load_placed_step_for_pcblib, resolved_footprint_name, step_model_candidates,
 };
+use crate::custom_params::CustomSchParams;
 use crate::error::{AppError, Result};
 use crate::lceda::{LcedaClient, SearchItem};
 use crate::lcsc::{LcscClient, LcscProduct};
@@ -48,6 +49,8 @@ pub struct BatchOptions {
     /// What happens to downloaded 3D models before they are embedded (logo removal).
     pub models: Arc<ModelCleanup>,
     pub progress: Option<ExportProgressCallback>,
+    /// User-set schematic library parameters applied before the export runs.
+    pub custom: CustomSchParams,
 }
 
 /// The Altium colour integer for a configured `#RRGGBB`.
@@ -880,6 +883,7 @@ async fn export_merged_components_parallel(
         summary,
         progress,
         &mut first_error,
+        &options.custom,
     )
     .await;
 
@@ -1028,6 +1032,7 @@ async fn build_merged_components_parallel(
     summary: &mut BatchSummary,
     progress: &mut BatchProgress,
     first_error: &mut Option<AppError>,
+    custom: &CustomSchParams,
 ) -> Vec<IndexedMergeArtifacts> {
     let semaphore = Arc::new(Semaphore::new(parallel));
     let merged_pcblib_file = Arc::new(merged_pcblib_file.to_string());
@@ -1038,6 +1043,7 @@ async fn build_merged_components_parallel(
         let semaphore = semaphore.clone();
         let merged_pcblib_file = merged_pcblib_file.clone();
         let models = Arc::clone(models);
+        let custom = custom.clone();
         join_set.spawn(async move {
             let _permit = semaphore
                 .acquire_owned()
@@ -1052,6 +1058,7 @@ async fn build_merged_components_parallel(
                 schematic_stroke_color,
                 schematic_fill_color,
                 &models,
+                &custom,
             )
             .await;
             // An append merge only needs the streams, and reducing the part here keeps
@@ -1103,6 +1110,7 @@ async fn build_named_merged_component(
     schematic_stroke_color: [u8; 3],
     schematic_fill_color: Option<[u8; 3]>,
     models: &ModelCleanup,
+    custom: &CustomSchParams,
 ) -> Result<IndexedMergeArtifacts> {
     let schlib_record = if targets.schlib {
         let symbol_data = named
@@ -1119,6 +1127,7 @@ async fn build_named_merged_component(
             named.english_metadata.as_ref(),
             color_bgr(schematic_stroke_color),
             fill_bgr(schematic_fill_color),
+            custom,
         )?;
         Some(schlib_record_from_component(&component)?)
     } else {
@@ -1344,6 +1353,7 @@ async fn export_component(
             options.english_metadata,
             color_bgr(options.schematic_stroke_color),
             fill_bgr(options.schematic_fill_color),
+            &options.custom,
         )
         .await?;
     }
@@ -1495,6 +1505,7 @@ mod tests {
             schematic_fill_color: Some([255, 255, 224]),
             models: Default::default(),
             progress: None,
+            custom: Default::default(),
         };
 
         assert_eq!(resolve_library_name(&options), "ids");

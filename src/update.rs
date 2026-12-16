@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const DOWNLOAD_BASE: &str = "https://github.com/kurveno/seex/releases/download";
+const DOWNLOAD_BASE: &str = "https://github.com/mufei01/seex/releases/download";
 
 /// The asset a release of `tag` ships for `os` / `arch`, named the way the
 /// release workflow names it (`seex-<tag>-<os>-<arch>.exe` on Windows,
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(
             release_asset_url_for("v6.0.0", "windows", "x86_64", &[]).as_deref(),
             Some(
-                "https://github.com/kurveno/seex/releases/download/v6.0.0/seex-v6.0.0-windows-x86_64.exe"
+                "https://github.com/mufei01/seex/releases/download/v6.0.0/seex-v6.0.0-windows-x86_64.exe"
             )
         );
         assert_eq!(

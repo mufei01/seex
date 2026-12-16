@@ -54,6 +54,7 @@ use crate::cadence::step_place::{
 };
 use crate::cadence::symbol_layout::{ipc2612_layout, is_box_symbol};
 use crate::cadence::tools::{CadenceTools, collect_footprint_files, package_footprints};
+use crate::custom_params::CustomSchParams;
 use crate::easyeda::ComponentData;
 use crate::easyeda::EasyedaApi;
 use crate::easyeda::step_logo::plain_model;
@@ -111,6 +112,8 @@ pub struct CadenceBatchOptions {
     pub allegro_product: Option<String>,
     /// Custom output locations; empty entries use the default layout.
     pub paths: CadencePaths,
+    /// User-set schematic library parameters applied before the export runs.
+    pub custom: CustomSchParams,
 }
 
 /// User-chosen output locations. Each entry is optional; a relative path is taken
@@ -770,6 +773,7 @@ pub async fn export_cadence_batch(options: CadenceBatchOptions) -> Result<Cadenc
     let parallel = options.parallel.max(1).min(ids.len().max(1));
     let semaphore = Arc::new(Semaphore::new(parallel));
     let mut join_set = JoinSet::new();
+    let custom = options.custom.clone();
     for id in ids {
         let api = api.clone();
         let lcsc_client = lcsc_client.clone();
@@ -779,6 +783,7 @@ pub async fn export_cadence_batch(options: CadenceBatchOptions) -> Result<Cadenc
         let claims = claims.clone();
         let library_models = library_models.clone();
         let semaphore = semaphore.clone();
+        let custom = custom.clone();
         join_set.spawn(async move {
             let _permit = semaphore
                 .acquire_owned()
@@ -793,6 +798,7 @@ pub async fn export_cadence_batch(options: CadenceBatchOptions) -> Result<Cadenc
                 &claims,
                 &library_models,
                 &id,
+                &custom,
             )
             .await;
             (id, result)
@@ -1169,6 +1175,7 @@ pub(crate) async fn prepare_part(
     layout: &CadenceLayout,
     library_models: &LibraryModels,
     lcsc_id: &str,
+    custom: &CustomSchParams,
 ) -> Result<PreparedPart> {
     validate_lcsc_id(lcsc_id)?;
     let lcsc_id = normalize_id(lcsc_id);
@@ -1180,6 +1187,11 @@ pub(crate) async fn prepare_part(
     );
     let mut component = component?;
     apply_requested_metadata(&mut component, lcsc_client).await;
+    // The designator set on the Export page replaces the fetched one; it feeds
+    // the reference prefix the part is classified and named with below.
+    if let Some(designator) = custom.designator_override() {
+        component.designator = designator;
+    }
 
     // Some LCSC titles already end in the part number ("BAT54WS_C466657").
     let title = strip_lcsc_suffix(&component.title, &lcsc_id);
@@ -1265,6 +1277,11 @@ pub(crate) async fn prepare_part(
         } else {
             title.clone()
         };
+    }
+    // The parameter rows set on the Export page: names the symbol already carries
+    // replace that field, the rest travel on as extra user properties.
+    if let Ok(symbol) = symbol.as_mut() {
+        crate::kicad::symbol_converter::apply_custom_parameters(symbol, custom);
     }
     let labels = if two_terminal {
         PinLabels {
@@ -1933,8 +1950,18 @@ async fn generate_component(
     claims: &Mutex<HashSet<String>>,
     library_models: &LibraryModels,
     lcsc_id: &str,
+    custom: &CustomSchParams,
 ) -> Result<GeneratedComponent> {
-    let prepared = prepare_part(api, lcsc_client, catalog, layout, library_models, lcsc_id).await?;
+    let prepared = prepare_part(
+        api,
+        lcsc_client,
+        catalog,
+        layout,
+        library_models,
+        lcsc_id,
+        custom,
+    )
+    .await?;
     let (model_dir, model_file) = prepared.model_location(layout);
     let refdes = prepared.refdes();
     let PreparedPart {
@@ -2977,6 +3004,7 @@ mod tests {
             cadence_root: None,
             allegro_product: None,
             paths: CadencePaths::default(),
+            custom: Default::default(),
         };
         let err = validate_options(&options).unwrap_err().to_string();
         assert!(err.contains("at least one Cadence export target"));

@@ -638,7 +638,7 @@ pub fn progress_bar(value: f32, message: impl Into<SharedString>) -> impl IntoEl
                 .items_center()
                 .justify_center()
                 .text_size(px(theme::scaled_font(22.0)))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(theme::text_color())
                 .child(message),
         )
@@ -691,7 +691,7 @@ pub fn color_setting(
             div().w(px(100.0)).child(
                 Input::new(input)
                     .text_size(px(20.0))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::NORMAL)
                     .border(px(theme::BORDER_SM))
                     .border_color(theme::border())
                     .rounded(px(theme::RADIUS_SM)),
@@ -712,7 +712,7 @@ pub fn form_input(state: &Entity<InputState>) -> Input {
     Input::new(state)
         .with_size(Size::Large)
         .text_size(px(22.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::NORMAL)
         .border(px(theme::BORDER_SM))
         .border_color(theme::border())
         .rounded(px(theme::RADIUS_MD))
@@ -724,7 +724,7 @@ pub fn form_input(state: &Entity<InputState>) -> Input {
 pub fn form_input_compact(state: &Entity<InputState>) -> Input {
     Input::new(state)
         .text_size(px(20.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::NORMAL)
         .border(px(theme::BORDER_SM))
         .border_color(theme::border())
         .rounded(px(theme::RADIUS_SM))

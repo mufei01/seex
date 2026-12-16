@@ -118,6 +118,9 @@ pub struct KiSymbol {
     pub manufacturer: String,
     pub lcsc_id: String,
     pub jlc_id: String,
+    /// Parameter rows the user set on the Export page that no standard property
+    /// carries; written as extra property nodes (KiCad) or user properties (Cadence).
+    pub extra_properties: Vec<(String, String)>,
     pub units: Vec<KiSymbolUnit>,
     pub pins: Vec<KiPin>,
     pub rectangles: Vec<KiRectangle>,

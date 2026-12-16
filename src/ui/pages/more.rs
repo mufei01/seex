@@ -160,7 +160,16 @@ impl SeexUi {
                             }),
                         )
                         .into_any_element()
-                    }),
+                    })
+                    .child(components::button(
+                        "auto-update",
+                        locale::t("Auto update", "自动更新"),
+                        true,
+                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            this.start_auto_update();
+                            cx.notify();
+                        }),
+                    )),
             );
 
         if let Some(error) = update.error {

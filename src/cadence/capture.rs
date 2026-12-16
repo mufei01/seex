@@ -675,7 +675,7 @@ fn lib_part_from(
         let _ = writeln!(
             xml,
             "        <SymbolUserProp>\n          <Defn name=\"{}\" val=\"{}\"/>\n        </SymbolUserProp>",
-            xml_escape(name),
+            xml_escape(&name),
             xml_escape(&value)
         );
     }
@@ -789,19 +789,23 @@ fn refdes_prefix(reference: &str) -> String {
     }
 }
 
-fn user_properties(symbol: &KiSymbol) -> Vec<(&'static str, String)> {
-    let mut props = Vec::new();
-    let mut push = |name: &'static str, value: &str| {
+fn user_properties(symbol: &KiSymbol) -> Vec<(String, String)> {
+    let mut props: Vec<(String, String)> = Vec::new();
+    let push = |props: &mut Vec<(String, String)>, name: &str, value: &str| {
         let value = value.trim();
         if !value.is_empty() {
-            props.push((name, value.to_string()));
+            props.push((name.to_string(), value.to_string()));
         }
     };
-    push("Manufacturer", &symbol.manufacturer);
-    push("Description", &symbol.description);
-    push("Datasheet", &symbol.datasheet);
-    push("LCSC Part", &symbol.lcsc_id);
-    push("JLC Part", &symbol.jlc_id);
+    push(&mut props, "Manufacturer", &symbol.manufacturer);
+    push(&mut props, "Description", &symbol.description);
+    push(&mut props, "Datasheet", &symbol.datasheet);
+    push(&mut props, "LCSC Part", &symbol.lcsc_id);
+    push(&mut props, "JLC Part", &symbol.jlc_id);
+    // The parameter rows set on the Export page that no standard property carries.
+    for (name, value) in &symbol.extra_properties {
+        push(&mut props, name, value);
+    }
     props
 }
 
@@ -2001,6 +2005,7 @@ mod tests {
             manufacturer: String::new(),
             lcsc_id: String::new(),
             jlc_id: String::new(),
+            extra_properties: Vec::new(),
             units,
             pins: single.pins,
             rectangles: single.rectangles,

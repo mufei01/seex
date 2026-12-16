@@ -4,6 +4,7 @@
 
 pub mod export;
 pub mod font;
+pub mod libraries;
 pub mod monitor;
 pub mod more;
 pub mod settings;

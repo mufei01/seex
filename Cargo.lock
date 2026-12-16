@@ -5517,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "seex"
-version = "7.0.1"
+version = "7.1.0"
 dependencies = [
  "arboard",
  "cfb",
@@ -5527,6 +5527,7 @@ dependencies = [
  "directories",
  "earcutr",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "gpui",
  "gpui-base",

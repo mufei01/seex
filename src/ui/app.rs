@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use gpui::*;
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::scroll::{ScrollableElement, ScrollbarMode};
 use gpui_component::{InteractiveElementExt as _, Root, Theme as KitTheme, ThemeMode};
 
 use crate::config::{AppConfig, ExportConfig, MonitorConfig};
@@ -26,8 +27,8 @@ use crate::ui::{comic, components, fonts, theme};
 
 pub const PATTERN_QUICK: &str = "regex:(?m)^(C\\d{3,})$";
 pub const PATTERN_FULL: &str = "regex:编号[：:]\\s*(C\\d+)";
-const RELEASES_API_URL: &str = "https://api.github.com/repos/kurveno/seex/releases/latest";
-const RELEASES_WEB_URL: &str = "https://github.com/kurveno/seex/releases/latest";
+const RELEASES_API_URL: &str = "https://api.github.com/repos/mufei01/seex/releases/latest";
+const RELEASES_WEB_URL: &str = "https://github.com/mufei01/seex/releases/latest";
 /// How long after start-up the first background update check runs, and how
 /// often it asks again. The check used to happen only when someone pressed the
 /// button on the More page, so a release could sit unnoticed indefinitely.
@@ -39,6 +40,9 @@ pub enum Page {
     Monitor,
     Export,
     Settings,
+    /// The library viewer: the symbols, footprints and 3D models an export
+    /// produced, linked into one component each.
+    Libraries,
 }
 
 /// Every text box the pages own, created the first time a page asks for it.
@@ -61,6 +65,21 @@ pub enum InputSlot {
     CadencePadstacks,
     /// STEP model folder.
     CadenceModels,
+    /// The custom designator in the custom-parameter editor.
+    CustomDesignator,
+    /// The designator box of the Altium device editor.
+    AltiumDesignator,
+    /// The comment box of the Altium device editor.
+    AltiumComment,
+    /// The description box of the Altium device editor.
+    AltiumDescription,
+}
+
+/// The two text boxes of one parameter row in the custom-parameter editor,
+/// created the first time the editor draws that row.
+pub struct ParamRowInputs {
+    pub name: Entity<InputState>,
+    pub value: Entity<InputState>,
 }
 
 pub enum ManualImportStatus {
@@ -147,12 +166,22 @@ pub enum FileDialogKind {
     PickOlb,
     /// The Cadence installation to bind.
     PickCadenceRoot,
+    /// The schematic library file the viewer opens.
+    PickSchLibFile,
+    /// The footprint library file the viewer matches against.
+    PickFootprintLibFile,
 }
 
 impl FileDialogKind {
     /// Whether the dialog picks a folder rather than a file.
     pub fn wants_folder(self) -> bool {
-        !matches!(self, FileDialogKind::SaveCsv | FileDialogKind::PickOlb)
+        !matches!(
+            self,
+            FileDialogKind::SaveCsv
+                | FileDialogKind::PickOlb
+                | FileDialogKind::PickSchLibFile
+                | FileDialogKind::PickFootprintLibFile
+        )
     }
 }
 
@@ -211,6 +240,24 @@ impl PathField {
             PathField::Models => state.export_cadence_model_dir = value,
         }
     }
+}
+
+/// What the library viewer is waiting for the user to confirm: a deletion
+/// shown as a confirmation strip before it runs.
+#[derive(Clone, Debug)]
+pub enum LibraryAction {
+    /// The selected KiCad symbol is deleted from its library.
+    DeleteSymbol,
+    /// The selected KiCad footprint file is deleted.
+    DeleteFootprint,
+    /// The selected Altium device is deleted from its `.SchLib`.
+    DeleteAltiumDevice,
+    /// The selected device is deleted from its integrated library (`.IntLib`).
+    DeleteIntlibDevice,
+    /// The selected Altium footprint is deleted from its `.PcbLib`.
+    DeleteAltiumFootprint,
+    /// One file of a binary library is deleted.
+    DeleteFile(std::path::PathBuf),
 }
 
 pub struct FileDialogResult {
@@ -283,7 +330,7 @@ pub struct SeexUi {
     /// One text box per [`InputSlot`], created the first time a page asks for
     /// it so the constructor need not know every field up front.
     inputs: HashMap<InputSlot, Entity<InputState>>,
-    _input_subscriptions: Vec<Subscription>,
+    pub(crate) _input_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
     pub file_dialog_tx: Sender<FileDialogResult>,
     pub file_dialog_rx: Receiver<FileDialogResult>,
@@ -314,6 +361,49 @@ pub struct SeexUi {
     pub mono_family: SharedString,
     /// Why the last attempt to bind a Cadence folder failed.
     pub cadence_bind_error: Option<String>,
+    /// The custom-parameter editor window is open.
+    pub show_param_editor: bool,
+    /// One pair of text boxes per parameter row, keyed by row index; cleared
+    /// whenever the rows change so every box is re-seeded from the state.
+    param_row_inputs: HashMap<usize, ParamRowInputs>,
+    /// The schematic library file the viewer has picked; empty until one is.
+    pub library_sch_path: String,
+    /// The footprint library file matched against it; empty until one is.
+    pub library_fp_path: String,
+    /// The footprint library the schematic library's devices cascade into when
+    /// they are deleted.
+    pub matched_footprint: Option<crate::ui::pages::libraries::MatchedFootprint>,
+    /// Whether the viewer shows the footprint library view rather than the
+    /// schematic one.
+    pub library_show_footprints: bool,
+    /// The width (px) of the library list pane; changed by dragging the splitter.
+    pub library_list_width: f32,
+    /// While the splitter is being dragged: (pointer start x, start width).
+    pub library_split_drag: Option<(f32, f32)>,
+    /// The library file the viewer has open; `None` until one is picked.
+    pub library_open: Option<crate::ui::pages::libraries::OpenedLibrary>,
+    /// The entry selected in the open library: a symbol or footprint index.
+    pub library_selected: Option<usize>,
+    /// The deletion the viewer is waiting to confirm.
+    pub library_action: Option<LibraryAction>,
+    /// Whether the selected symbol's content editor is open.
+    pub device_edit_open: bool,
+    /// The working copy of the selected symbol's properties while editing.
+    pub device_edit_rows: Vec<(String, String)>,
+    /// One pair of text boxes per edited row, keyed by row index; cleared
+    /// whenever the rows change so every box is re-seeded from the working copy.
+    pub(crate) device_edit_inputs: HashMap<usize, ParamRowInputs>,
+    /// The Altium content editor is open for the selected entry.
+    pub altium_edit_open: bool,
+    /// Working copy of the selected Altium entry's designator, comment and
+    /// description (`.SchLib` devices).
+    pub altium_edit_designator: String,
+    pub altium_edit_comment: String,
+    pub altium_edit_description: String,
+    /// Working copy of the selected Altium entry's parameter rows.
+    pub altium_edit_rows: Vec<(String, String)>,
+    /// One pair of text boxes per Altium edited row, keyed by row index.
+    pub(crate) altium_edit_inputs: HashMap<usize, ParamRowInputs>,
 }
 
 pub fn app_title() -> String {
@@ -420,6 +510,9 @@ pub fn run() {
             ThemeMode::Light
         };
         KitTheme::change(mode, None, cx);
+        // Always show the scrollbars so every scrollable area tells you there
+        // is more content below.
+        KitTheme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         comic::apply_kit(cx);
 
         let font_names = cx.text_system().all_font_names();
@@ -653,6 +746,26 @@ impl SeexUi {
             font_names,
             mono_family,
             cadence_bind_error: None,
+            show_param_editor: false,
+            param_row_inputs: HashMap::new(),
+            library_sch_path: String::new(),
+            library_fp_path: String::new(),
+            matched_footprint: None,
+            library_show_footprints: false,
+            library_list_width: 300.0,
+            library_split_drag: None,
+            library_open: None,
+            library_selected: None,
+            library_action: None,
+            device_edit_open: false,
+            device_edit_rows: Vec::new(),
+            device_edit_inputs: HashMap::new(),
+            altium_edit_open: false,
+            altium_edit_designator: String::new(),
+            altium_edit_comment: String::new(),
+            altium_edit_description: String::new(),
+            altium_edit_rows: Vec::new(),
+            altium_edit_inputs: HashMap::new(),
         }
     }
 
@@ -806,6 +919,120 @@ impl SeexUi {
         }
     }
 
+    /// Opens the custom-parameter editor window over the page.
+    pub fn open_param_editor(&mut self, cx: &mut Context<Self>) {
+        self.show_param_editor = true;
+        // Every box is re-seeded from the state, so the window always shows what
+        // is saved rather than boxes left over from an earlier edit.
+        self.param_row_inputs.clear();
+        cx.notify();
+    }
+
+    /// Closes the custom-parameter editor window.
+    pub fn close_param_editor(&mut self, cx: &mut Context<Self>) {
+        self.show_param_editor = false;
+        self.param_row_inputs.clear();
+        cx.notify();
+    }
+
+    /// Appends an empty parameter row; the boxes below it are re-seeded.
+    pub fn add_param_row(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .custom_sch_params
+                .parameters
+                .push(crate::custom_params::CustomParameter::default());
+        }
+        self.param_row_inputs.clear();
+        self.mark_config_dirty();
+        cx.notify();
+    }
+
+    /// Removes the row at `index`; every box is re-seeded afterwards so the rows
+    /// below it keep writing to the right one.
+    pub fn remove_param_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Ok(mut state) = self.state.lock() {
+            if index < state.custom_sch_params.parameters.len() {
+                state.custom_sch_params.parameters.remove(index);
+            }
+        }
+        self.param_row_inputs.clear();
+        self.mark_config_dirty();
+        cx.notify();
+    }
+
+    /// The name and value boxes of parameter row `index`, created the first time
+    /// the editor draws that row.
+    pub fn param_row_inputs(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Entity<InputState>) {
+        if let Some(row) = self.param_row_inputs.get(&index) {
+            return (row.name.clone(), row.value.clone());
+        }
+        let (name, value) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.custom_sch_params.parameters.get(index).cloned())
+            .map(|parameter| (parameter.name, parameter.value))
+            .unwrap_or_default();
+        let name_input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let value_input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let name_subscription = cx.subscribe_in(
+            &name_input,
+            window,
+            move |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.param_row_changed(index, cx);
+                }
+            },
+        );
+        let value_subscription = cx.subscribe_in(
+            &value_input,
+            window,
+            move |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.param_row_changed(index, cx);
+                }
+            },
+        );
+        self._input_subscriptions.push(name_subscription);
+        self._input_subscriptions.push(value_subscription);
+        self.param_row_inputs.insert(
+            index,
+            ParamRowInputs {
+                name: name_input.clone(),
+                value: value_input.clone(),
+            },
+        );
+        (name_input, value_input)
+    }
+
+    /// Folds an edited row box back into the state the export reads.
+    fn param_row_changed(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (name, value) = self
+            .param_row_inputs
+            .get(&index)
+            .map(|row| {
+                (
+                    row.name.read(cx).value().to_string(),
+                    row.value.read(cx).value().to_string(),
+                )
+            })
+            .unwrap_or_default();
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(parameter) = state.custom_sch_params.parameters.get_mut(index) {
+                parameter.name = name;
+                parameter.value = value;
+            }
+        }
+        self.mark_config_dirty();
+        cx.notify();
+    }
+
     /// The colour a swatch shows, or `None` for the fill's "no colour".
     pub fn color_of(&self, slot: ColorSlot) -> Option<[u8; 3]> {
         slot.color(self)
@@ -868,6 +1095,22 @@ impl SeexUi {
             InputSlot::CadenceModels => (
                 locale::t("e.g. D:\\Libs\\3D_Models", "例如 D:\\Libs\\3D_Models"),
                 field(|state| state.export_cadence_model_dir.clone()),
+            ),
+            InputSlot::CustomDesignator => (
+                locale::t("e.g. R?", "例如 R?"),
+                field(|state| state.custom_sch_params.designator.clone()),
+            ),
+            InputSlot::AltiumDesignator => (
+                locale::t("e.g. R?", "例如 R?"),
+                self.altium_edit_designator.clone(),
+            ),
+            InputSlot::AltiumComment => (
+                locale::t("Comment", "注释"),
+                self.altium_edit_comment.clone(),
+            ),
+            InputSlot::AltiumDescription => (
+                locale::t("Description", "描述"),
+                self.altium_edit_description.clone(),
             ),
         }
     }
@@ -940,6 +1183,28 @@ impl SeexUi {
                 cx.notify();
                 return;
             }
+            InputSlot::CustomDesignator => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.custom_sch_params.designator = value;
+                }
+            }
+            // The Altium editor boxes are working copies, not settings: typing
+            // repaints, nothing is saved until the editor's Save button.
+            InputSlot::AltiumDesignator => {
+                self.altium_edit_designator = value;
+                cx.notify();
+                return;
+            }
+            InputSlot::AltiumComment => {
+                self.altium_edit_comment = value;
+                cx.notify();
+                return;
+            }
+            InputSlot::AltiumDescription => {
+                self.altium_edit_description = value;
+                cx.notify();
+                return;
+            }
         }
         self.mark_config_dirty();
         cx.notify();
@@ -994,6 +1259,7 @@ impl SeexUi {
                 None,
                 cx,
             );
+            KitTheme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         }
     }
 
@@ -1002,6 +1268,27 @@ impl SeexUi {
     /// This is the button on the More page, so a failure is worth reporting.
     pub fn start_update_check(&self) {
         self.run_update_check(true);
+    }
+
+    /// The "auto update" button: when the last check found a newer release it
+    /// downloads and installs it on this click; otherwise it only checks for
+    /// updates — the install stays a separate, manual click.
+    pub fn start_auto_update(&self) {
+        let newer =
+            self.update_state
+                .lock()
+                .map(|state| {
+                    !state.updating
+                        && state.latest_version.as_deref().is_some_and(|version| {
+                            version_is_newer(version, env!("CARGO_PKG_VERSION"))
+                        })
+                })
+                .unwrap_or(false);
+        if newer {
+            spawn_update_install(Arc::clone(&self.update_state));
+        } else {
+            self.start_update_check();
+        }
     }
 
     /// The check itself. A background one keeps quiet when it cannot reach
@@ -1116,6 +1403,16 @@ impl SeexUi {
                         .add_filter("OrCAD Capture library", &["olb", "OLB"])
                         .pick_file()
                 }
+                FileDialogKind::PickSchLibFile => dialog
+                    .add_filter("Altium integrated library", &["IntLib"])
+                    .add_filter("KiCad symbol library", &["kicad_sym"])
+                    .add_filter("Altium schematic library", &["SchLib"])
+                    .add_filter("OrCAD Capture library", &["olb"])
+                    .pick_file(),
+                FileDialogKind::PickFootprintLibFile => dialog
+                    .add_filter("Altium footprint library", &["PcbLib"])
+                    .add_filter("KiCad footprint", &["kicad_mod"])
+                    .pick_file(),
             };
             let _ = sender.send(FileDialogResult { kind, path });
         });
@@ -1129,6 +1426,7 @@ impl SeexUi {
             FileDialogKind::PickCadenceFolder(field) => Some(field.input_slot()),
             FileDialogKind::PickOlb => Some(InputSlot::CadenceOlb),
             FileDialogKind::PickCadenceRoot => Some(InputSlot::CadenceRoot),
+            FileDialogKind::PickSchLibFile | FileDialogKind::PickFootprintLibFile => None,
         }
     }
 
@@ -1143,6 +1441,17 @@ impl SeexUi {
             FileDialogKind::PickCadenceFolder(field) => field.value(&state),
             FileDialogKind::PickOlb => PathField::Symbols.value(&state),
             FileDialogKind::PickCadenceRoot => state.export_cadence_root.clone(),
+            // The library dialogs open where the picked libraries sit. Give
+            // start_at the file path itself: it takes the parent folder and
+            // fills the name in.
+            FileDialogKind::PickSchLibFile => self.library_sch_path.clone(),
+            FileDialogKind::PickFootprintLibFile => {
+                if self.library_fp_path.trim().is_empty() {
+                    self.library_sch_path.clone()
+                } else {
+                    self.library_fp_path.clone()
+                }
+            }
         }
     }
 
@@ -1168,6 +1477,7 @@ impl SeexUi {
                 let path = crate::monitor::normalize_path_string(&path.to_string_lossy());
                 let mut refreshed = Vec::new();
                 let mut bind_error = None;
+                let mut open_library: Option<(bool, String)> = None;
                 if let Ok(mut state) = self.state.lock() {
                     match result.kind {
                         FileDialogKind::SaveCsv => {
@@ -1203,6 +1513,14 @@ impl SeexUi {
                                 Err(error) => bind_error = Some(Some(error.to_string())),
                             }
                         }
+                        FileDialogKind::PickSchLibFile => {
+                            // The viewer loads the picked schematic library; the
+                            // read runs after the lock below.
+                            open_library = Some((true, path.clone()));
+                        }
+                        FileDialogKind::PickFootprintLibFile => {
+                            open_library = Some((false, path.clone()));
+                        }
                     }
                 }
                 // Drop the cached box so the next frame seeds it from the value
@@ -1212,6 +1530,13 @@ impl SeexUi {
                 }
                 if let Some(error) = bind_error {
                     self.cadence_bind_error = error;
+                }
+                if let Some((is_schematic, library_path)) = open_library {
+                    if is_schematic {
+                        self.pick_schlib_file(std::path::Path::new(&library_path));
+                    } else {
+                        self.pick_footprint_file(std::path::Path::new(&library_path));
+                    }
                 }
                 applied = true;
                 self.mark_config_dirty();
@@ -1319,6 +1644,10 @@ impl SeexUi {
                 "e.g. D:\\Libs\\3D_Models",
                 "例如 D:\\Libs\\3D_Models",
             ),
+            (InputSlot::CustomDesignator, "e.g. R?", "例如 R?"),
+            (InputSlot::AltiumDesignator, "e.g. R?", "例如 R?"),
+            (InputSlot::AltiumComment, "Comment", "注释"),
+            (InputSlot::AltiumDescription, "Description", "描述"),
         ] {
             if let Some(entity) = self.inputs.get(&slot).cloned() {
                 entity.update(cx, |state, cx| {
@@ -1389,7 +1718,7 @@ impl SeexUi {
             .border_color(theme::border())
             .text_color(theme::white())
             .child(comic::title_backdrop())
-            .on_double_click(|_, window, _| window.zoom_window())
+            .on_double_click(|_, window, _| toggle_window_zoom(window))
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _window, _cx| {
                 this.title_drag = false;
             }))
@@ -1475,7 +1804,7 @@ impl SeexUi {
                         } else {
                             comic::WindowControlIcon::Maximize
                         },
-                        cx.listener(|_, _: &ClickEvent, window, _| window.zoom_window()),
+                        cx.listener(|_, _: &ClickEvent, window, _| toggle_window_zoom(window)),
                     ))
                     .child(comic::window_control(
                         "comic-window-close",
@@ -1510,6 +1839,7 @@ impl SeexUi {
                     .overflow_x_scroll()
                     .child(self.nav_item(Page::Monitor, locale::t("Collect", "收集"), cx))
                     .child(self.nav_item(Page::Export, locale::t("Export", "导出"), cx))
+                    .child(self.nav_item(Page::Libraries, locale::t("Libraries", "库查看"), cx))
                     .child(self.nav_item(Page::Settings, locale::t("Settings", "设置"), cx)),
             )
             .child(components::hint(
@@ -1567,6 +1897,7 @@ impl SeexUi {
         let page = match self.page {
             Page::Monitor => self.monitor_page(window, cx),
             Page::Export => self.export_page(window, cx),
+            Page::Libraries => self.libraries_page(window, cx),
             Page::Settings => self.settings_page(window, cx),
         };
 
@@ -1837,7 +2168,7 @@ impl Render for SeexUi {
                         self.font_latin.clone(),
                         self.han_fallbacks.clone(),
                     ))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::NORMAL)
                     .bg(theme::card())
                     .rounded(px((radius - border).max(0.0)))
                     .child(self.title_bar(window, cx))
@@ -1846,7 +2177,244 @@ impl Render for SeexUi {
                     .child(self.status_bar(window, cx)),
             );
 
-        div().size_full().bg(transparent_black()).child(frame)
+        let mut root = div()
+            .size_full()
+            .bg(transparent_black())
+            .relative()
+            .child(frame);
+        if self.show_param_editor {
+            root = root.child(self.param_editor_overlay(window, cx));
+        }
+        root
+    }
+}
+
+impl SeexUi {
+    /// The custom-parameter editor: a window floating over the page. It carries
+    /// the designator box, one row of boxes per parameter, and the buttons that
+    /// add, remove and close it. Everything written here is saved with the other
+    /// settings and read by the export while the switch is on.
+    fn param_editor_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self
+            .state
+            .lock()
+            .map(|state| state.custom_sch_params.parameters.clone())
+            .unwrap_or_default();
+        let designator_input = self.input(InputSlot::CustomDesignator, window, cx);
+        let active = self
+            .state
+            .lock()
+            .map(|state| state.custom_sch_params.is_active())
+            .unwrap_or(false);
+
+        let mut row_list = div().flex().flex_col().gap(px(8.0)).w_full();
+        for index in 0..rows.len() {
+            let (name_input, value_input) = self.param_row_inputs(index, window, cx);
+            row_list = row_list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .text_size(px(14.0))
+                            .text_color(theme::muted())
+                            .child((index + 1).to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(components::form_input_compact(&name_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(components::form_input_compact(&value_input)),
+                    )
+                    .child(components::small_button(
+                        format!("remove-param-row-{index}"),
+                        locale::t("Remove", "删除"),
+                        cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                            this.remove_param_row(index, cx);
+                        }),
+                    )),
+            );
+        }
+        if rows.is_empty() {
+            row_list = row_list.child(components::empty_state(locale::t(
+                "No rows yet — every parameter the export fetches is used as it is.",
+                "还没有参数行 —— 导出将原样使用从网络获取的参数。",
+            )));
+        }
+
+        let card = div()
+            .id("param-editor-card")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w(px(780.0))
+            .max_h(px((window.viewport_size().height.as_f32() - 120.0).max(360.0)))
+            .px(px(20.0))
+            .py(px(16.0))
+            .bg(theme::surface())
+            .border(px(theme::BORDER))
+            .border_color(theme::border())
+            .rounded(px(theme::RADIUS_LG))
+            .shadow(theme::hard_shadow(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(components::panel_title(locale::t(
+                        "Custom schematic parameters",
+                        "自定义原理图库参数",
+                    )))
+                    .child(components::small_button(
+                        "param-editor-close",
+                        locale::t("Close", "关闭"),
+                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            this.close_param_editor(cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(theme::muted())
+                    .child(locale::t(
+                        "While the switch is on and rows are set, the export writes these parameters only — the fetched ones are not imported. The designator replaces the fetched one. With no rows set, the export uses the fetched parameters as before.",
+                        "开关打开且设置了参数行时，导出只写入这些参数，不再导入网络参数；Designator 会替换获取到的位号。没有设置参数行时，导出仍使用网络获取的参数。",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(components::fixed_label(locale::t("Designator:", "Designator:")))
+                    .child(
+                        div()
+                            .w(px(260.0))
+                            .child(components::form_input(&designator_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.0))
+                            .text_color(theme::muted())
+                            .child(locale::t(
+                                "Reference designator written into the symbols, e.g. R?",
+                                "写入符号的位号，例如 R?",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.0))
+                            .text_color(theme::muted())
+                            .child(locale::t("Parameter name", "参数名")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.0))
+                            .text_color(theme::muted())
+                            .child(locale::t("Parameter value", "参数值")),
+                    )
+                    .child(div().w(px(76.0))),
+            )
+            .child(
+                div()
+                    .id("param-rows-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scrollbar()
+                    .pr(px(16.0))
+                    .child(row_list),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(components::button(
+                        "param-row-add",
+                        locale::t("+ Add row", "+ 添加一行"),
+                        true,
+                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            this.add_param_row(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(if active {
+                                        theme::success()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .child(if active {
+                                        locale::t(
+                                            "Active: the export writes these custom parameters only.",
+                                            "已启用：导出只使用这些自定义参数。",
+                                        )
+                                    } else {
+                                        locale::t(
+                                            "Nothing set — the export uses the fetched parameters.",
+                                            "没有设置 —— 导出使用网络获取的参数。",
+                                        )
+                                    }),
+                            )
+                            .child(components::primary_button(
+                                "param-editor-done",
+                                locale::t("Done", "完成"),
+                                true,
+                                cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                    this.close_param_editor(cx);
+                                }),
+                            )),
+                    ),
+            );
+
+        div()
+            .id("param-editor-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Rgba {
+                a: 0.45,
+                ..theme::ink()
+            })
+            .child(card)
+            .into_any_element()
     }
 }
 
@@ -1883,6 +2451,7 @@ pub fn apply_config_to_state(config: &AppConfig, state: &mut MonitorState) {
     state.export_cadence_keep_model_logo = config.export.cadence_keep_model_logo;
     state.export_cadence_new_library = config.export.cadence_new_library;
     state.set_export_remove_model_logo(config.export.remove_model_logo);
+    state.custom_sch_params = config.export.custom_sch_params.clone();
     state.set_matched_save_path(config.monitor.matched_save_path.clone());
     state.set_bom_language(config.monitor.bom_language.clone());
 }
@@ -1925,6 +2494,7 @@ pub fn snapshot_config(
             cadence_keep_model_logo: state.export_cadence_keep_model_logo,
             cadence_new_library: state.export_cadence_new_library,
             remove_model_logo: state.export_remove_model_logo,
+            custom_sch_params: state.custom_sch_params.clone(),
         },
         monitor: MonitorConfig {
             matched_save_path: state.matched_save_path.clone(),
@@ -2097,6 +2667,19 @@ pub fn copy_to_clipboard(text: &str) {
 /// `folder` says which kind of picker it is: a folder picker opens the nearest existing
 /// ancestor of the value (the folder itself may not exist yet), while a file picker opens
 /// the nearest existing ancestor of the value's parent and fills in the file name.
+/// Toggles the window between maximized and restored.
+///
+/// gpui's `zoom_window()` always maximizes on Windows, so a window that is
+/// already maximized is restored through the platform instead.
+fn toggle_window_zoom(window: &mut Window) {
+    #[cfg(target_os = "windows")]
+    if window.is_maximized() {
+        crate::ui::windowing::restore_window(window);
+        return;
+    }
+    window.zoom_window();
+}
+
 fn start_at(value: &str, folder: bool) -> (Option<PathBuf>, Option<String>) {
     let trimmed = value.trim().trim_matches(['"', ' ']);
     if trimmed.is_empty() {

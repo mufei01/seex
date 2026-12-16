@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1252;
+use flate2::read::ZlibDecoder;
 
 use super::pcblib::{ModelData, PcbLibrary, write_pcblib};
 use super::schlib::Component;
@@ -602,6 +603,488 @@ pub(crate) fn normalize_lcsc_id(value: &str) -> Option<String> {
         return None;
     }
     Some(format!("C{digits}"))
+}
+
+// ---------------------------------------------------------------------------
+// Viewer editing of Altium libraries
+// ---------------------------------------------------------------------------
+
+/// One device of a `.SchLib`, as the viewer shows and edits it.
+#[derive(Debug, Clone)]
+pub(crate) struct SchlibDeviceInfo {
+    pub name: String,
+    pub description: String,
+    /// The text of the Designator record (`RECORD=34`).
+    pub designator: String,
+    /// The text of the Comment record (`RECORD=41`, `NAME=Comment`).
+    pub comment: String,
+    /// The parameter rows the device carries, in file order (Comment excluded).
+    pub parameters: Vec<(String, String)>,
+    /// The footprint the device links to: the PCBLIB implementation record's
+    /// MODELNAME (RECORD=45), when it has one.
+    pub footprint: Option<String>,
+}
+
+/// One footprint of a `.PcbLib` with its parameter rows.
+#[derive(Debug, Clone)]
+pub(crate) struct PcblibEntry {
+    pub name: String,
+    /// The rows of the footprint's Parameters stream (PATTERN, HEIGHT, …).
+    pub parameters: Vec<(String, String)>,
+}
+
+/// Reads every device of one `.SchLib` with its editable content.
+pub(crate) fn read_schlib_devices(path: &Path) -> Result<Vec<SchlibDeviceInfo>> {
+    let records = read_schlib_records(path)?;
+    let mut devices = Vec::with_capacity(records.len());
+    for record in &records {
+        let mut designator = String::new();
+        let mut comment = String::new();
+        let mut parameters = Vec::new();
+        let mut footprint: Option<String> = None;
+        let mut offset = 0usize;
+        let data = &record.data;
+        while offset < data.len() {
+            let block = read_block(data, &mut offset, "SchLib component data")?;
+            if block.flags != 0 {
+                continue;
+            }
+            let pairs = parse_param_pairs(&schlib_cstring_text(block.payload));
+            match param_value(&pairs, "RECORD").unwrap_or_default() {
+                "34" => designator = param_value(&pairs, "TEXT").unwrap_or_default().to_string(),
+                "41" => {
+                    let name = param_value(&pairs, "NAME").unwrap_or_default().to_string();
+                    let value = param_value(&pairs, "TEXT").unwrap_or_default().to_string();
+                    if name.eq_ignore_ascii_case("Comment") {
+                        comment = value;
+                    } else {
+                        parameters.push((name, value));
+                    }
+                }
+                "45" => {
+                    let model_type = param_value(&pairs, "MODELTYPE").unwrap_or_default();
+                    if model_type.is_empty() || model_type.eq_ignore_ascii_case("PCBLIB") {
+                        let name = param_value(&pairs, "MODELNAME").unwrap_or_default().trim();
+                        if !name.is_empty() {
+                            footprint = Some(name.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        devices.push(SchlibDeviceInfo {
+            name: record.name.clone(),
+            description: record.description.clone(),
+            designator,
+            comment,
+            parameters,
+            footprint,
+        });
+    }
+    Ok(devices)
+}
+
+/// Writes one device's edited content back into its `.SchLib`.
+///
+/// The device's drawing is untouched: only the text blocks carry the edit — the
+/// header's description, the Designator and Comment records, and the parameter
+/// records — and each edited block is re-serialized with its other parameters
+/// kept as they were. No block is added or removed, so the record count the
+/// library's weight refers to stays valid.
+pub(crate) fn save_schlib_device(
+    path: &Path,
+    name: &str,
+    designator: &str,
+    comment: &str,
+    description: &str,
+    parameters: &[(String, String)],
+) -> Result<()> {
+    let mut records = read_schlib_records(path)?;
+    let Some(record) = records
+        .iter_mut()
+        .find(|record| record.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(AppError::Other(format!(
+            "device {name} is not in {}",
+            path.display()
+        )));
+    };
+
+    // The parameter rows are read in block order (see read_schlib_devices), so
+    // the edited rows line up with the parameter blocks in the same order: a
+    // row can rename its parameter as well as change its value.
+    let mut updated = Vec::with_capacity(record.data.len());
+    let mut offset = 0usize;
+    let data = std::mem::take(&mut record.data);
+    let mut row_index = 0usize;
+    while offset < data.len() {
+        let block_start = offset;
+        let block = read_block(&data, &mut offset, "SchLib component data")?;
+        if block.flags == 0 {
+            let pairs = parse_param_pairs(&schlib_cstring_text(block.payload));
+            let mut new_pairs = pairs.clone();
+            let mut changed = false;
+            match param_value(&pairs, "RECORD").unwrap_or_default() {
+                "1" => replace_param(
+                    &mut new_pairs,
+                    "COMPONENTDESCRIPTION",
+                    description,
+                    &mut changed,
+                ),
+                "34" => replace_param(&mut new_pairs, "TEXT", designator, &mut changed),
+                "41" => {
+                    let param_name = param_value(&pairs, "NAME").unwrap_or_default().to_string();
+                    if param_name.eq_ignore_ascii_case("Comment") {
+                        replace_param(&mut new_pairs, "TEXT", comment, &mut changed);
+                    } else {
+                        if let Some((edited_name, edited_value)) = parameters.get(row_index) {
+                            let edited_name = edited_name.trim();
+                            if !edited_name.is_empty() && edited_name != param_name {
+                                replace_param(&mut new_pairs, "NAME", edited_name, &mut changed);
+                            }
+                            replace_param(&mut new_pairs, "TEXT", edited_value, &mut changed);
+                        }
+                        row_index += 1;
+                    }
+                }
+                _ => {}
+            }
+            if changed {
+                updated.extend_from_slice(&param_block_bytes(&new_pairs));
+                continue;
+            }
+        }
+        // Untouched: the block's original bytes travel as they were.
+        updated.extend_from_slice(&data[block_start..offset]);
+    }
+
+    record.data = updated;
+    record.description = description.to_string();
+    write_schlib_records(&records, path)
+}
+
+/// Removes one device from a `.SchLib`; the header is rebuilt around the rest.
+pub(crate) fn delete_schlib_device(path: &Path, name: &str) -> Result<()> {
+    let mut records = read_schlib_records(path)?;
+    let before = records.len();
+    records.retain(|record| !record.name.eq_ignore_ascii_case(name));
+    if records.len() == before {
+        return Err(AppError::Other(format!(
+            "device {name} is not in {}",
+            path.display()
+        )));
+    }
+    if records.is_empty() {
+        return Err(AppError::Other(
+            "a SchLib cannot be emptied — delete the file instead".to_string(),
+        ));
+    }
+    write_schlib_records(&records, path)
+}
+
+/// Reads every footprint of one `.PcbLib` with its parameter rows.
+pub(crate) fn read_pcblib_entries(path: &Path) -> Result<Vec<PcblibEntry>> {
+    let library = read_pcblib_records(path)?;
+    let mut entries = Vec::with_capacity(library.components.len());
+    for component in &library.components {
+        let parameters =
+            first_param_block_pairs(&component.parameters, "PcbLib parameters").unwrap_or_default();
+        entries.push(PcblibEntry {
+            name: component.name.clone(),
+            parameters,
+        });
+    }
+    Ok(entries)
+}
+
+/// Writes one footprint's edited parameter rows back into its `.PcbLib`.
+pub(crate) fn save_pcblib_footprint_parameters(
+    path: &Path,
+    name: &str,
+    pairs: &[(String, String)],
+) -> Result<()> {
+    let mut library = read_pcblib_records(path)?;
+    let Some(component) = library
+        .components
+        .iter_mut()
+        .find(|component| component.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(AppError::Other(format!(
+            "footprint {name} is not in {}",
+            path.display()
+        )));
+    };
+    component.parameters = param_block_bytes(pairs);
+    write_pcblib_records(&library, path)
+}
+
+/// Removes one footprint from a `.PcbLib`. Its 3D models stay in the library:
+/// a model entry carries a GUID, not the footprint's name, so which model
+/// belonged to it cannot be read back without parsing the footprint data.
+pub(crate) fn delete_pcblib_footprint(path: &Path, name: &str) -> Result<()> {
+    let mut library = read_pcblib_records(path)?;
+    let before = library.components.len();
+    library
+        .components
+        .retain(|component| !component.name.eq_ignore_ascii_case(name));
+    if library.components.len() == before {
+        return Err(AppError::Other(format!(
+            "footprint {name} is not in {}",
+            path.display()
+        )));
+    }
+    write_pcblib_records(&library, path)
+}
+
+/// Serialize one parameter block, the shape the library streams hold.
+fn param_block_bytes(pairs: &[(String, String)]) -> Vec<u8> {
+    let mut writer = SchWriter::default();
+    let mut params = SchParams::default();
+    for (key, value) in pairs {
+        params.push(key.clone(), value.clone());
+    }
+    writer.write_cstring_param_block(&params);
+    writer.into_inner()
+}
+
+/// Set one parameter's value in place, appending it when the block never had
+/// it; `changed` reports whether the block's bytes differ.
+fn replace_param(pairs: &mut Vec<(String, String)>, key: &str, value: &str, changed: &mut bool) {
+    match pairs
+        .iter()
+        .position(|(existing, _)| existing.eq_ignore_ascii_case(key))
+    {
+        Some(index) => {
+            if pairs[index].1 != value {
+                pairs[index].1 = value.to_string();
+                *changed = true;
+            }
+        }
+        None => {
+            pairs.push((key.to_string(), value.to_string()));
+            *changed = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading Altium integrated libraries (.IntLib)
+// ---------------------------------------------------------------------------
+
+/// The contents of an Altium integrated library: the devices of its embedded
+/// schematic library and the footprints of its embedded footprint library.
+#[derive(Debug, Clone, Default)]
+pub struct IntLibContents {
+    pub devices: Vec<SchlibDeviceInfo>,
+    pub footprints: Vec<PcblibEntry>,
+}
+
+const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Decompresses one embedded library stream. The stream carries a one-byte
+/// marker before the zlib payload; both offsets are tried so a stream without
+/// the marker still reads. The result must be a compound-file library.
+fn decompress_embedded(data: &[u8]) -> Result<Vec<u8>> {
+    for skip in [0usize, 1] {
+        let mut decoder = ZlibDecoder::new(&data[skip..]);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_ok() && out.starts_with(&CFB_MAGIC) {
+            return Ok(out);
+        }
+    }
+    Err(AppError::Other(
+        "the embedded library stream is not a zlib-compressed library".to_string(),
+    ))
+}
+
+/// Reads an Altium integrated library (.IntLib). Its embedded schematic and
+/// footprint libraries are zlib-compressed standard library files, so each is
+/// decompressed to a scratch file and read with the ordinary library readers.
+pub(crate) fn read_intlib(path: &Path) -> Result<IntLibContents> {
+    let file =
+        File::open(path).map_err(|e| crate::text_export::io_error("read library", path, e))?;
+    let mut compound = CompoundFile::open(file)?;
+
+    // The embedded libraries live under the SchLib/ and PCBLib/ storages.
+    let mut schlib_paths = Vec::new();
+    let mut pcblib_paths = Vec::new();
+    for entry in compound.walk() {
+        if !entry.is_stream() {
+            continue;
+        }
+        let full = entry.path().to_path_buf();
+        let parent = full
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let name = full.to_string_lossy().to_lowercase();
+        if parent == "/schlib" && name.ends_with(".schlib") {
+            schlib_paths.push(full);
+        } else if parent == "/pcblib" && name.ends_with(".pcblib") {
+            pcblib_paths.push(full);
+        }
+    }
+    schlib_paths.sort();
+    pcblib_paths.sort();
+
+    let mut contents = IntLibContents::default();
+    for stream_path in &schlib_paths {
+        let data = read_stream_bytes(&mut compound, &stream_path.to_string_lossy())?;
+        let library = decompress_embedded(&data)?;
+        let scratch = temp_path("intlib_schlib", "SchLib");
+        fs::write(&scratch, &library)
+            .map_err(|e| AppError::Other(format!("could not stage the embedded SchLib: {e}")))?;
+        let devices = read_schlib_devices(&scratch)?;
+        fs::remove_file(&scratch).ok();
+        contents.devices.extend(devices);
+    }
+    for stream_path in &pcblib_paths {
+        let data = read_stream_bytes(&mut compound, &stream_path.to_string_lossy())?;
+        let library = decompress_embedded(&data)?;
+        let scratch = temp_path("intlib_pcblib", "PcbLib");
+        fs::write(&scratch, &library)
+            .map_err(|e| AppError::Other(format!("could not stage the embedded PcbLib: {e}")))?;
+        let file = File::open(&scratch)
+            .map_err(|e| AppError::Other(format!("could not open the embedded PcbLib: {e}")))?;
+        let mut embedded = CompoundFile::open(file)?;
+        let footprints = read_embedded_footprints(&mut embedded)?;
+        fs::remove_file(&scratch).ok();
+        contents.footprints.extend(footprints);
+    }
+
+    if contents.devices.is_empty() && contents.footprints.is_empty() {
+        return Err(AppError::Other(format!(
+            "{} holds no readable embedded libraries",
+            path.display()
+        )));
+    }
+    Ok(contents)
+}
+
+/// Reads the footprints of an embedded PcbLib leniently. Altium's own embedded
+/// footprint libraries do not carry every stream seex writes — no WideStrings,
+/// no UniqueIdPrimitiveInformation — so only the names and the Parameters
+/// streams are read; a footprint whose parameters cannot be resolved is still
+/// listed, by name, rather than failing the whole library.
+fn read_embedded_footprints(compound: &mut CompoundFile<File>) -> Result<Vec<PcblibEntry>> {
+    let names = read_pcblib_component_names(compound)?;
+    let derived_sections = collect_sections(names.iter().map(String::as_str));
+    let explicit_sections = read_pcblib_section_keys(compound).unwrap_or_default();
+
+    let mut entries = Vec::with_capacity(names.len());
+    for (index, name) in names.into_iter().enumerate() {
+        let parameters = resolve_section_key(
+            compound,
+            &name,
+            explicit_sections.get(&name).map(String::as_str),
+            &derived_sections[index],
+            "Parameters",
+        )
+        .ok()
+        .and_then(|section_key| {
+            read_stream_bytes(compound, &format!("/{section_key}/Parameters")).ok()
+        })
+        .and_then(|data| first_param_block_pairs(&data, "PcbLib parameters").ok())
+        .unwrap_or_default();
+        entries.push(PcblibEntry { name, parameters });
+    }
+    Ok(entries)
+}
+
+/// Splits an embedded library stream into its leading marker byte (when it has
+/// one) and the decompressed library bytes.
+fn split_embedded(data: &[u8]) -> Result<(Option<u8>, Vec<u8>)> {
+    let library = decompress_embedded(data)?;
+    let mut marker = None;
+    if data.len() > 1 {
+        let mut decoder = ZlibDecoder::new(&data[1..]);
+        let mut probe = Vec::new();
+        if decoder.read_to_end(&mut probe).is_ok() && probe == library {
+            marker = Some(data[0]);
+        }
+    }
+    Ok((marker, library))
+}
+
+/// Recompresses library bytes into the form an embedded stream carries: the
+/// original marker byte followed by zlib data.
+fn compress_embedded(marker: Option<u8>, library: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(library)
+        .map_err(|e| AppError::Other(format!("could not compress the embedded library: {e}")))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| AppError::Other(format!("could not compress the embedded library: {e}")))?;
+    let mut out = Vec::with_capacity(compressed.len() + 1);
+    if let Some(marker) = marker {
+        out.push(marker);
+    }
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+/// Deletes a device from an `.IntLib`: its record is removed from whichever
+/// embedded schematic library carries it, and that stream is compressed back
+/// into the compound file. The library cross-reference tables are left as they
+/// were.
+pub(crate) fn delete_intlib_device(path: &Path, device_name: &str) -> Result<()> {
+    let mut compound = cfb::open_rw(path)?;
+
+    // The embedded schematic libraries, in a stable order.
+    let mut schlib_paths: Vec<PathBuf> = Vec::new();
+    for entry in compound.walk() {
+        if !entry.is_stream() {
+            continue;
+        }
+        let full = entry.path().to_path_buf();
+        let parent = full
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let name = full.to_string_lossy().to_lowercase();
+        if parent == "/schlib" && name.ends_with(".schlib") {
+            schlib_paths.push(full);
+        }
+    }
+    schlib_paths.sort();
+
+    for stream_path in schlib_paths {
+        let data = read_stream_bytes(&mut compound, &stream_path.to_string_lossy())?;
+        let (marker, library) = split_embedded(&data)?;
+        let scratch = temp_path("intlib_del_schlib", "SchLib");
+        fs::write(&scratch, &library)
+            .map_err(|e| AppError::Other(format!("could not stage the embedded SchLib: {e}")))?;
+        let devices = read_schlib_devices(&scratch)?;
+        if !devices
+            .iter()
+            .any(|device| device.name.eq_ignore_ascii_case(device_name))
+        {
+            fs::remove_file(&scratch).ok();
+            continue;
+        }
+        if let Err(error) = delete_schlib_device(&scratch, device_name) {
+            fs::remove_file(&scratch).ok();
+            return Err(error);
+        }
+        let new_library = fs::read(&scratch);
+        fs::remove_file(&scratch).ok();
+        let new_library = new_library?;
+        let new_stream = compress_embedded(marker, &new_library)?;
+        compound.remove_stream(&stream_path)?;
+        {
+            let mut created = compound.create_stream(&stream_path)?;
+            created.write_all(&new_stream)?;
+        }
+        compound.flush()?;
+        return Ok(());
+    }
+
+    Err(AppError::Other(format!(
+        "device {device_name} is not in {}",
+        path.display()
+    )))
 }
 
 fn parse_schlib_record(name: String, data: Vec<u8>) -> Result<SchlibRecord> {
@@ -1774,6 +2257,345 @@ fn audit_preserved_streams(source: &Path, roundtrip: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod editing_tests {
+    use super::{
+        PcblibComponentRecord, PcblibRecordLibrary, delete_pcblib_footprint, delete_schlib_device,
+        param_block_bytes, read_pcblib_entries, read_schlib_devices, read_schlib_records,
+        save_pcblib_footprint_parameters, save_schlib_device, schlib_record_from_component,
+        temp_path, write_pcblib_records, write_schlib_records,
+    };
+    use crate::altium::schlib::{
+        SchlibMetadata, SchlibParameter, build_component_from_payload_with_metadata,
+    };
+    use serde_json::Value;
+    use std::fs;
+
+    fn fixture_component(name: &str) -> super::SchlibRecord {
+        let payload: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/easyeda_symbol.json"))
+                .expect("symbol fixture");
+        let metadata = SchlibMetadata {
+            description: Some("Original".to_string()),
+            designator: Some("U?".to_string()),
+            comment: Some(name.to_string()),
+            parameters: vec![SchlibParameter {
+                name: "SEEX_COMPONENT_ID".to_string(),
+                value: "C2040".to_string(),
+            }],
+            footprint_model_name: None,
+            footprint_library_file: None,
+        };
+        let component = build_component_from_payload_with_metadata(&payload, name, &metadata)
+            .expect("build component");
+        schlib_record_from_component(&component).expect("capture record")
+    }
+
+    #[test]
+    fn schlib_device_editing_writes_back_and_keeps_the_drawing() {
+        let path = temp_path("edit_schlib_device", "SchLib");
+        write_schlib_records(&[fixture_component("COMP_A")], &path).expect("write SchLib");
+
+        let devices = read_schlib_devices(&path).expect("read devices");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "COMP_A");
+        assert_eq!(devices[0].designator, "U?");
+        assert_eq!(devices[0].comment, "COMP_A");
+        assert_eq!(devices[0].description, "Original");
+        assert!(devices[0].parameters.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("SEEX_COMPONENT_ID") && value == "C2040"
+        }));
+
+        let before = read_schlib_records(&path).expect("read before");
+        save_schlib_device(
+            &path,
+            "COMP_A",
+            "R?",
+            "Edited comment",
+            "Edited description",
+            &[("SEEX_COMPONENT_ID".to_string(), "C9999".to_string())],
+        )
+        .expect("save device");
+
+        let after_devices = read_schlib_devices(&path).expect("read after");
+        assert_eq!(after_devices[0].designator, "R?");
+        assert_eq!(after_devices[0].comment, "Edited comment");
+        assert_eq!(after_devices[0].description, "Edited description");
+        assert_eq!(
+            after_devices[0]
+                .parameters
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("SEEX_COMPONENT_ID"))
+                .map(|(_, value)| value.as_str()),
+            Some("C9999")
+        );
+
+        // The drawing survived: the block count the weight refers to is
+        // unchanged — only the edited text blocks' bytes differ.
+        let after = read_schlib_records(&path).expect("read after");
+        assert_eq!(after[0].weight, before[0].weight);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn schlib_device_editing_can_rename_a_parameter() {
+        let path = temp_path("edit_schlib_rename", "SchLib");
+        write_schlib_records(&[fixture_component("COMP_A")], &path).expect("write SchLib");
+
+        let devices = read_schlib_devices(&path).expect("read devices");
+        assert_eq!(devices[0].parameters.len(), 1);
+        assert_eq!(devices[0].parameters[0].0, "SEEX_COMPONENT_ID");
+
+        // Rename the parameter as well as change its value.
+        let rows = vec![("Supplier_Part".to_string(), "C9999".to_string())];
+        save_schlib_device(&path, "COMP_A", "U?", "COMP_A", "Original", &rows)
+            .expect("save device");
+
+        let after = read_schlib_devices(&path).expect("read after");
+        assert_eq!(after[0].parameters.len(), 1);
+        assert_eq!(after[0].parameters[0].0, "Supplier_Part");
+        assert_eq!(after[0].parameters[0].1, "C9999");
+        // The rest of the device still reads as before.
+        assert_eq!(after[0].designator, "U?");
+        assert_eq!(after[0].comment, "COMP_A");
+        assert_eq!(after[0].description, "Original");
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn schlib_device_deletion_keeps_the_rest_of_the_library() {
+        let path = temp_path("edit_schlib_delete", "SchLib");
+        write_schlib_records(
+            &[fixture_component("COMP_A"), fixture_component("COMP_B")],
+            &path,
+        )
+        .expect("write SchLib");
+
+        let devices = read_schlib_devices(&path).expect("read devices");
+        assert_eq!(devices.len(), 2);
+        delete_schlib_device(&path, "COMP_A").expect("delete device");
+
+        let after = read_schlib_devices(&path).expect("read after");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].name, "COMP_B");
+
+        assert!(delete_schlib_device(&path, "Missing").is_err());
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn pcblib_footprint_parameters_round_trip_and_deletion() {
+        let mut library = PcblibRecordLibrary::default();
+        library.components.push(PcblibComponentRecord {
+            name: "Foot_C1".to_string(),
+            primitive_count: 0,
+            parameters: param_block_bytes(&[
+                ("PATTERN".to_string(), "Foot_C1".to_string()),
+                ("HEIGHT".to_string(), "0".to_string()),
+            ]),
+            wide_strings: Vec::new(),
+            data: Vec::new(),
+            extended_primitive_information_header: None,
+            extended_primitive_information: None,
+            unique_id_primitive_information: Vec::new(),
+        });
+        let path = temp_path("edit_pcblib_footprint", "PcbLib");
+        write_pcblib_records(&library, &path).expect("write PcbLib");
+
+        let entries = read_pcblib_entries(&path).expect("read entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Foot_C1");
+        assert_eq!(entries[0].parameters.len(), 2);
+
+        let edited = vec![
+            ("PATTERN".to_string(), "Foot_C1".to_string()),
+            ("HEIGHT".to_string(), "1.5".to_string()),
+            ("DESCRIPTION".to_string(), "edited".to_string()),
+        ];
+        save_pcblib_footprint_parameters(&path, "Foot_C1", &edited).expect("save parameters");
+        let after = read_pcblib_entries(&path).expect("read after");
+        assert_eq!(after[0].parameters, edited);
+
+        delete_pcblib_footprint(&path, "Foot_C1").expect("delete footprint");
+        let gone = read_pcblib_entries(&path).expect("read after delete");
+        assert!(gone.is_empty());
+
+        assert!(delete_pcblib_footprint(&path, "Missing").is_err());
+        fs::remove_file(path).ok();
+    }
+}
+
+#[cfg(test)]
+mod intlib_tests {
+    use super::{read_intlib, schlib_record_from_component, temp_path, write_schlib_records};
+    use crate::altium::pcblib::{PcbComponent, PcbLibrary, write_pcblib};
+    use crate::altium::schlib::{
+        SchlibMetadata, SchlibParameter, build_component_from_payload_with_metadata,
+    };
+    use serde_json::Value;
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+
+    /// Wraps library bytes the way an `.IntLib` embeds them: a one-byte marker
+    /// followed by the zlib-compressed library.
+    fn embed(library: &[u8]) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+            encoder.write_all(library).unwrap();
+            encoder.finish().unwrap();
+        }
+        let mut out = vec![0x02];
+        out.extend(compressed);
+        out
+    }
+
+    /// Writes an `.IntLib` whose SchLib/ and PCBLib/ storages hold the given
+    /// libraries, embedded the way Altium embeds them.
+    fn write_test_intlib(path: &Path, schlib: &[u8], pcblib: &[u8]) {
+        let file = fs::File::create(path).expect("create IntLib file");
+        let mut compound = cfb::CompoundFile::create(file).expect("create IntLib");
+        compound
+            .create_storage("/SchLib/")
+            .expect("create SchLib storage");
+        let mut stream = compound
+            .create_stream("/SchLib/0.schlib")
+            .expect("create 0.schlib stream");
+        stream.write_all(&embed(schlib)).expect("write schlib");
+        compound
+            .create_storage("/PCBLib/")
+            .expect("create PCBLib storage");
+        let mut stream = compound
+            .create_stream("/PCBLib/0.pcblib")
+            .expect("create 0.pcblib stream");
+        stream.write_all(&embed(pcblib)).expect("write pcblib");
+        compound.flush().expect("flush IntLib");
+    }
+
+    #[test]
+    fn intlib_round_trip_reads_the_embedded_libraries() {
+        // The embedded schematic library, written by seex's own writer.
+        let payload: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/easyeda_symbol.json"))
+                .expect("symbol fixture");
+        let metadata = SchlibMetadata {
+            description: Some("Roundtrip component".to_string()),
+            designator: Some("U?".to_string()),
+            comment: Some("COMP_A".to_string()),
+            parameters: vec![SchlibParameter {
+                name: "SEEX_COMPONENT_ID".to_string(),
+                value: "C2040".to_string(),
+            }],
+            footprint_model_name: None,
+            footprint_library_file: None,
+        };
+        let component = build_component_from_payload_with_metadata(&payload, "COMP_A", &metadata)
+            .expect("build component");
+        let record = schlib_record_from_component(&component).expect("capture record");
+        let schlib_path = temp_path("intlib_test_schlib", "SchLib");
+        write_schlib_records(&[record], &schlib_path).expect("write SchLib");
+
+        // The embedded footprint library, written by seex's own writer.
+        let mut library = PcbLibrary::default();
+        library.components.push(PcbComponent {
+            name: "Foot_C1".to_string(),
+            description: String::new(),
+            height_raw: 0,
+            pads: Vec::new(),
+            arcs: Vec::new(),
+            tracks: Vec::new(),
+            regions: Vec::new(),
+            bodies: Vec::new(),
+            extended_primitive_information: Vec::new(),
+        });
+        let pcblib_path = temp_path("intlib_test_pcblib", "PcbLib");
+        write_pcblib(&library, &pcblib_path).expect("write PcbLib");
+
+        // Assemble the integrated library and read it back.
+        let intlib_path = temp_path("intlib_test", "IntLib");
+        write_test_intlib(
+            &intlib_path,
+            &fs::read(&schlib_path).unwrap(),
+            &fs::read(&pcblib_path).unwrap(),
+        );
+
+        let contents = read_intlib(&intlib_path).expect("read IntLib");
+        assert_eq!(contents.devices.len(), 1);
+        assert_eq!(contents.devices[0].name, "COMP_A");
+        assert_eq!(contents.devices[0].designator, "U?");
+        assert_eq!(contents.footprints.len(), 1);
+        assert_eq!(contents.footprints[0].name, "Foot_C1");
+
+        fs::remove_file(&schlib_path).ok();
+        fs::remove_file(&pcblib_path).ok();
+        fs::remove_file(&intlib_path).ok();
+    }
+
+    #[test]
+    fn intlib_device_deletion_removes_the_record_from_the_embedded_schlib() {
+        let payload: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/easyeda_symbol.json"))
+                .expect("symbol fixture");
+        let make = |name: &str| {
+            let metadata = SchlibMetadata {
+                description: Some("Del component".to_string()),
+                designator: Some("U?".to_string()),
+                comment: Some(name.to_string()),
+                parameters: Vec::new(),
+                footprint_model_name: None,
+                footprint_library_file: None,
+            };
+            let component = build_component_from_payload_with_metadata(&payload, name, &metadata)
+                .expect("build component");
+            schlib_record_from_component(&component).expect("capture record")
+        };
+        let schlib_path = temp_path("intlib_del_test_schlib", "SchLib");
+        write_schlib_records(&[make("COMP_A"), make("COMP_B")], &schlib_path)
+            .expect("write SchLib");
+        let pcblib_path = temp_path("intlib_del_test_pcblib", "PcbLib");
+        let mut library = PcbLibrary::default();
+        library.components.push(PcbComponent {
+            name: "Foot_C1".to_string(),
+            description: String::new(),
+            height_raw: 0,
+            pads: Vec::new(),
+            arcs: Vec::new(),
+            tracks: Vec::new(),
+            regions: Vec::new(),
+            bodies: Vec::new(),
+            extended_primitive_information: Vec::new(),
+        });
+        write_pcblib(&library, &pcblib_path).expect("write PcbLib");
+
+        let intlib_path = temp_path("intlib_del_test", "IntLib");
+        write_test_intlib(
+            &intlib_path,
+            &fs::read(&schlib_path).unwrap(),
+            &fs::read(&pcblib_path).unwrap(),
+        );
+
+        let before = read_intlib(&intlib_path).expect("read IntLib");
+        assert_eq!(before.devices.len(), 2);
+
+        super::delete_intlib_device(&intlib_path, "COMP_A").expect("delete device");
+
+        let after = read_intlib(&intlib_path).expect("read after");
+        assert_eq!(after.devices.len(), 1);
+        assert_eq!(after.devices[0].name, "COMP_B");
+        // The footprint library is untouched.
+        assert_eq!(after.footprints.len(), 1);
+        assert_eq!(after.footprints[0].name, "Foot_C1");
+
+        assert!(super::delete_intlib_device(&intlib_path, "Missing").is_err());
+
+        fs::remove_file(&schlib_path).ok();
+        fs::remove_file(&pcblib_path).ok();
+        fs::remove_file(&intlib_path).ok();
+    }
 }
 
 #[cfg(test)]

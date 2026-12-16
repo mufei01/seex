@@ -8,6 +8,7 @@
 //! view of past clipboard text — opens on request.
 
 use gpui::*;
+use gpui_component::scroll::ScrollableElement;
 
 use crate::ui::app::{
     FileDialogKind, HintArea, InputSlot, ManualImportStatus, Page, SeexUi, copy_to_clipboard,
@@ -203,7 +204,8 @@ impl SeexUi {
             .border(px(theme::BORDER_SM))
             .border_color(theme::subtle_border())
             .bg(theme::row_bg())
-            .overflow_y_scroll();
+            .overflow_y_scrollbar()
+            .pr(px(16.0));
 
         if history.is_empty() {
             list = list.child(components::empty_state(locale::t(
@@ -451,7 +453,8 @@ impl SeexUi {
             .w_full()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll();
+            .overflow_y_scrollbar()
+            .pr(px(16.0));
         if items.is_empty() {
             list = list.child(components::empty_state(locale::t(
                 "No matches yet — copy an LCSC part number and it appears here.",

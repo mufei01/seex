@@ -11,6 +11,7 @@ pub mod components;
 pub mod fonts;
 pub mod locale;
 pub mod pages;
+pub mod preview;
 pub mod theme;
 pub mod windowing;
 

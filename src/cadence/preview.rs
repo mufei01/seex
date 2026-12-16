@@ -204,6 +204,7 @@ pub async fn preview_part(
         layout,
         &context.library_models,
         lcsc_id,
+        &Default::default(),
     )
     .await?;
     let (model_dir, model_file) = prepared.model_location(layout);

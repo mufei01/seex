@@ -34,6 +34,7 @@ pub(crate) fn sample_symbol() -> KiSymbol {
         manufacturer: "TI".to_string(),
         lcsc_id: "C7950".to_string(),
         jlc_id: String::new(),
+        extra_properties: Vec::new(),
         units: Vec::new(),
         pins: vec![
             // Left side pins point right (KiCad orientation 0 => EasyEDA rotation 180).
@@ -761,6 +762,7 @@ fn export_to_scratch_folder() {
                     olb: std::env::var("SEEX_SCRATCH_OLB").ok(),
                     ..Default::default()
                 },
+                custom: Default::default(),
             },
         ))
         .unwrap();
@@ -796,7 +798,13 @@ fn audit_parts() {
     let models = LibraryModels::default();
     for id in ids.split_whitespace() {
         let part = match runtime.block_on(crate::cadence::workflow::prepare_part(
-            &api, None, &catalog, &layout, &models, id,
+            &api,
+            None,
+            &catalog,
+            &layout,
+            &models,
+            id,
+            &Default::default(),
         )) {
             Ok(part) => part,
             Err(err) => {

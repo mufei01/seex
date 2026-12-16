@@ -171,7 +171,6 @@ pub fn apply_rounded_region(window: &Window, cx: &App, radius: f32) {
     }
     #[link(name = "gdi32")]
     unsafe extern "system" {
-        fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> Hrgn;
         fn CreateRoundRectRgn(
             left: i32,
             top: i32,
@@ -221,15 +220,20 @@ pub fn apply_rounded_region(window: &Window, cx: &App, radius: f32) {
                     return;
                 }
                 let diameter = (radius * 2.0).round() as i32;
+                if diameter <= 0 {
+                    // Maximised: hand the window back to Windows with no region,
+                    // so its own maximize/restore works. A region left over from
+                    // the rounded frame can keep the restore button from doing
+                    // anything when it is clicked.
+                    SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                    return;
+                }
                 let left = left.round() as i32;
                 let top = top.round() as i32;
                 let right = (left + width).max(left + 1);
                 let bottom = (top + height).max(top + 1);
-                let region = if diameter <= 0 {
-                    CreateRectRgn(left, top, right + 1, bottom + 1)
-                } else {
-                    CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter)
-                };
+                let region =
+                    CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter);
                 if region.is_null() {
                     return;
                 }
@@ -243,3 +247,40 @@ pub fn apply_rounded_region(window: &Window, cx: &App, radius: f32) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn apply_rounded_region(_window: &Window, _cx: &App, _radius: f32) {}
+
+/// Restores a maximized window to its previous size.
+///
+/// gpui's `Window::zoom_window()` only maximizes on Windows — its platform
+/// `zoom()` always calls `ShowWindowAsync(hwnd, SW_MAXIMIZE)` — so clicking the
+/// restore button while maximized did nothing. Restoring has to ask Windows
+/// directly.
+#[cfg(target_os = "windows")]
+pub fn restore_window(window: &Window) {
+    use std::ffi::c_void;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    type Hwnd = *mut c_void;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> i32;
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as Hwnd;
+    unsafe {
+        ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_window(window: &Window) {
+    window.zoom_window();
+}

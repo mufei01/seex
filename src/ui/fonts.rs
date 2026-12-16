@@ -24,18 +24,10 @@ pub fn remember(font: Font) {
     }
 }
 
-/// Faces that read as comic lettering, in the order to try them.
-const DISPLAY_CANDIDATES: [&str; 4] = ["Comic Sans MS", "Comic Neue", "Ink Free", "Segoe Print"];
-
-/// The family the comic headings are drawn in: the first comic face installed,
-/// or `fallback` when the system has none.
-pub fn display_family(installed: &[String], fallback: &str) -> SharedString {
-    DISPLAY_CANDIDATES
-        .into_iter()
-        .find(|name| installed.iter().any(|font| font == name))
-        .unwrap_or(fallback)
-        .to_string()
-        .into()
+/// The family headings are drawn in: the same UI face as the body text (the
+/// comic display faces were retired with the soft theme).
+pub fn display_family(_installed: &[String], fallback: &str) -> SharedString {
+    fallback.to_string().into()
 }
 
 /// Remembers the display family for the pieces that ask for it without owning
@@ -46,31 +38,23 @@ pub fn remember_display(family: SharedString) {
     }
 }
 
-/// The font the comic headings and controls use, keeping the UI font's Han
-/// fallback chain so Chinese text in a heading still lands on the chosen Han
-/// face.
+/// The font headings and controls use: the same UI face as the body text.
 pub fn display_font() -> Font {
-    let family = DISPLAY_FAMILY
-        .lock()
-        .ok()
-        .and_then(|display| display.clone())
-        .unwrap_or_else(|| SharedString::from("Comic Sans MS"));
-    let fallbacks = ACTIVE
-        .lock()
-        .ok()
-        .and_then(|active| active.as_ref().and_then(|font| font.fallbacks.clone()));
+    if let Ok(active) = ACTIVE.lock() {
+        if let Some(font) = active.clone() {
+            return font;
+        }
+    }
     Font {
-        family,
-        fallbacks,
+        family: SharedString::from("Segoe UI"),
         ..Default::default()
     }
 }
 
-/// The same display face in bold italic, for the window's wordmark.
+/// The wordmark font: the UI face in bold.
 pub fn display_logo_font() -> Font {
     Font {
         weight: FontWeight::BOLD,
-        style: FontStyle::Italic,
         ..display_font()
     }
 }

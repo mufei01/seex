@@ -2,6 +2,7 @@
 //! gathered in one place now that collecting and exporting have their own tabs.
 
 use gpui::*;
+use gpui_component::scroll::ScrollableElement;
 
 use crate::ui::app::SeexUi;
 
@@ -39,7 +40,8 @@ impl SeexUi {
             .w_full()
             .h_full()
             .min_h(px(0.0))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
+            .pr(px(16.0))
             .child(
                 div()
                     .flex()

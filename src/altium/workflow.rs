@@ -13,6 +13,7 @@ use crate::altium::schlib::{
     Component, SchlibMetadata, SchlibParameter,
     build_component_from_payload_with_metadata_and_color, write_schlib,
 };
+use crate::custom_params::CustomSchParams;
 use crate::error::{AppError, Result};
 use crate::lceda::{LcedaClient, SearchItem};
 use crate::lcsc::{LcscClient, LcscProduct};
@@ -288,6 +289,7 @@ pub(crate) fn build_schlib_component_from_detail(
         english_metadata,
         0x68380B,
         0xE0FFFF,
+        &CustomSchParams::default(),
     )
 }
 
@@ -300,6 +302,7 @@ pub(crate) fn build_schlib_component_from_detail_with_color(
     english_metadata: Option<&LcscProduct>,
     stroke_color_bgr: i32,
     fill_color_bgr: i32,
+    custom: &CustomSchParams,
 ) -> Result<Component> {
     let metadata = build_schlib_metadata(
         item,
@@ -307,6 +310,7 @@ pub(crate) fn build_schlib_component_from_detail_with_color(
         footprint_model_name,
         footprint_library_file,
         english_metadata,
+        custom,
     );
     build_component_from_payload_with_metadata_and_color(
         symbol_data,
@@ -400,7 +404,17 @@ pub async fn export_schlib(
     out_dir: &Path,
     force: bool,
 ) -> Result<PathBuf> {
-    export_schlib_with_options(client, item, out_dir, force, false, 0x68380B, 0xE0FFFF).await
+    export_schlib_with_options(
+        client,
+        item,
+        out_dir,
+        force,
+        false,
+        0x68380B,
+        0xE0FFFF,
+        &CustomSchParams::default(),
+    )
+    .await
 }
 
 pub async fn export_schlib_with_options(
@@ -411,6 +425,7 @@ pub async fn export_schlib_with_options(
     english_metadata: bool,
     stroke_color_bgr: i32,
     fill_color_bgr: i32,
+    custom: &CustomSchParams,
 ) -> Result<PathBuf> {
     fs::create_dir_all(out_dir)?;
     let symbol_uuid = item
@@ -453,6 +468,7 @@ pub async fn export_schlib_with_options(
         english_metadata.as_ref(),
         stroke_color_bgr,
         fill_color_bgr,
+        custom,
     )?;
     write_schlib(&component, &out_file)?;
     Ok(out_file)
@@ -526,6 +542,7 @@ fn build_schlib_metadata(
     footprint_model_name: Option<&str>,
     footprint_library_file: Option<&str>,
     english_metadata: Option<&LcscProduct>,
+    custom: &CustomSchParams,
 ) -> SchlibMetadata {
     let resolved = ResolvedMetadata::from_lceda_search_item(
         item,
@@ -533,17 +550,25 @@ fn build_schlib_metadata(
         footprint_model_name,
         english_metadata,
     );
-    SchlibMetadata {
-        description: resolved.description,
-        designator: resolved.designator,
-        comment: resolved.comment,
-        parameters: resolved
+    // The user-set parameters go on top of the fetched ones: while the switch
+    // is on and rows are set, the fetched list is not imported at all; the
+    // designator replaces the fetched one.
+    let (designator, parameters) = crate::custom_params::apply_custom(
+        custom,
+        resolved.designator.clone(),
+        resolved
             .parameters
             .into_iter()
-            .map(|parameter| SchlibParameter {
-                name: parameter.name,
-                value: parameter.value,
-            })
+            .map(|parameter| (parameter.name, parameter.value))
+            .collect(),
+    );
+    SchlibMetadata {
+        description: resolved.description,
+        designator,
+        comment: resolved.comment,
+        parameters: parameters
+            .into_iter()
+            .map(|(name, value)| SchlibParameter { name, value })
             .collect(),
         footprint_model_name: resolved.footprint,
         footprint_library_file: footprint_library_file
@@ -580,7 +605,14 @@ mod tests {
             }),
         };
 
-        let metadata = build_schlib_metadata(&item, &json!({}), None, None, None);
+        let metadata = build_schlib_metadata(
+            &item,
+            &json!({}),
+            None,
+            None,
+            None,
+            &CustomSchParams::default(),
+        );
         assert_eq!(metadata.comment.as_deref(), Some("RP2040"));
     }
 
@@ -601,7 +633,14 @@ mod tests {
             }),
         };
 
-        let metadata = build_schlib_metadata(&item, &json!({}), None, None, None);
+        let metadata = build_schlib_metadata(
+            &item,
+            &json!({}),
+            None,
+            None,
+            None,
+            &CustomSchParams::default(),
+        );
         assert_eq!(metadata.comment.as_deref(), Some("2.4kHz"));
     }
 
@@ -621,7 +660,14 @@ mod tests {
             }),
         };
 
-        let metadata = build_schlib_metadata(&item, &json!({}), None, None, None);
+        let metadata = build_schlib_metadata(
+            &item,
+            &json!({}),
+            None,
+            None,
+            None,
+            &CustomSchParams::default(),
+        );
         assert_eq!(metadata.comment.as_deref(), Some("XC7Z020-2CLG400I"));
     }
 
@@ -668,7 +714,14 @@ mod tests {
             }),
         };
 
-        let metadata = build_schlib_metadata(&item, &json!({}), None, None, None);
+        let metadata = build_schlib_metadata(
+            &item,
+            &json!({}),
+            None,
+            None,
+            None,
+            &CustomSchParams::default(),
+        );
         let value = |name: &str| {
             metadata
                 .parameters
@@ -684,5 +737,60 @@ mod tests {
             value("ComponentLink1URL"),
             Some("https://www.lcsc.com/product-detail/C2040.html")
         );
+    }
+
+    #[test]
+    fn custom_parameters_replace_the_fetched_list_entirely() {
+        let item = SearchItem {
+            index: 0,
+            display_title: "RP2040".to_string(),
+            title: String::new(),
+            manufacturer: String::new(),
+            model_uuid: None,
+            raw: json!({
+                "product_code": "C2040",
+                "attributes": {
+                    "Manufacturer Part": "RP2040",
+                    "Designator": "U?",
+                    "Voltage": "3.3V"
+                }
+            }),
+        };
+        let custom = CustomSchParams {
+            enabled: true,
+            designator: "R?".to_string(),
+            parameters: vec![
+                crate::custom_params::CustomParameter {
+                    name: "voltage".to_string(),
+                    value: "5V".to_string(),
+                },
+                crate::custom_params::CustomParameter {
+                    name: "Owner".to_string(),
+                    value: "me".to_string(),
+                },
+            ],
+        };
+
+        let metadata = build_schlib_metadata(&item, &json!({}), None, None, None, &custom);
+
+        assert_eq!(metadata.designator.as_deref(), Some("R?"));
+        let value = |name: &str| {
+            metadata
+                .parameters
+                .iter()
+                .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
+                .map(|parameter| parameter.value.as_str())
+        };
+        assert_eq!(value("voltage"), Some("5V"));
+        assert_eq!(value("Owner"), Some("me"));
+        // The fetched parameters are not imported at all: the custom rows are
+        // the whole list.
+        assert_eq!(value("Manufacturer Part"), None);
+        let names: Vec<&str> = metadata
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["voltage", "Owner"]);
     }
 }

@@ -7,98 +7,14 @@ use gpui_component::Theme as KitTheme;
 
 use crate::ui::theme;
 
-/// The halftone dot screen printed over the paper behind the pages: a 26px
-/// diagonal grid of pink dots, swelling into bigger dots toward the top-right
-/// and bottom-left corners the way a comic printer lets the tone crowd a panel.
+/// The soft theme has a plain light page: no halftone screen behind the pages.
 pub fn backdrop() -> impl IntoElement {
-    canvas(
-        |bounds, _window, _cx| bounds,
-        |bounds, _, window, _cx| {
-            let pink = theme::primary();
-            let width = bounds.size.width.as_f32();
-            let height = bounds.size.height.as_f32();
-            let spacing = 26.0_f32;
-            let mut row = 0usize;
-            let mut y = spacing * 0.5;
-            while y < height {
-                let inset = if row % 2 == 0 { 0.0 } else { spacing * 0.5 };
-                let mut x = spacing * 0.5 + inset;
-                while x < width {
-                    let to_tr = ((width - x).powi(2) + y.powi(2)).sqrt();
-                    let to_bl = (x.powi(2) + (height - y).powi(2)).sqrt();
-                    let near = to_tr.min(to_bl);
-                    let swell = if near < 280.0 {
-                        (1.0 - near / 280.0).powi(2)
-                    } else {
-                        0.0
-                    };
-                    let diameter = 3.6 + swell * 5.2;
-                    let alpha = 0.16 + swell * 0.22;
-                    let color: Hsla = Rgba { a: alpha, ..pink }.into();
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            bounds.origin + point(px(x - diameter * 0.5), px(y - diameter * 0.5)),
-                            size(px(diameter), px(diameter)),
-                        ),
-                        corner_radii: Corners::all(px(diameter * 0.5)),
-                        background: color.into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::default(),
-                    });
-                    x += spacing;
-                }
-                y += spacing;
-                row += 1;
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+    div().absolute().top_0().left_0().size_full()
 }
 
-/// A quieter halftone screen for the accent-coloured title bar: ink dots in a
-/// denser grid, so the bar reads as printed paper rather than flat colour.
+/// The soft theme's title bar is flat: no dot screen printed over it.
 pub fn title_backdrop() -> impl IntoElement {
-    canvas(
-        |bounds, _window, _cx| bounds,
-        |bounds, _, window, _cx| {
-            let ink = theme::ink();
-            let width = bounds.size.width.as_f32();
-            let height = bounds.size.height.as_f32();
-            let spacing = 18.0_f32;
-            let mut row = 0usize;
-            let mut y = spacing * 0.5;
-            while y < height {
-                let inset = if row % 2 == 0 { 0.0 } else { spacing * 0.5 };
-                let mut x = spacing * 0.5 + inset;
-                while x < width {
-                    let diameter = 3.0_f32;
-                    let color: Hsla = Rgba { a: 0.16, ..ink }.into();
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            bounds.origin + point(px(x - diameter * 0.5), px(y - diameter * 0.5)),
-                            size(px(diameter), px(diameter)),
-                        ),
-                        corner_radii: Corners::all(px(diameter * 0.5)),
-                        background: color.into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::default(),
-                    });
-                    x += spacing;
-                }
-                y += spacing;
-                row += 1;
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+    div().absolute().top_0().left_0().size_full()
 }
 
 /// Which pictogram a title-bar window button carries.
@@ -131,7 +47,7 @@ pub fn window_control(
     } else {
         theme::text_color()
     };
-    let ink = theme::border();
+    let ink = theme::text_color();
     let marker: AnyElement = match icon {
         WindowControlIcon::Minimize => div()
             .w(px(15.0))
@@ -197,7 +113,8 @@ pub fn window_control(
 /// kit draws itself — inputs, the manual-import textarea, popovers, the colour
 /// picker, sliders and scrollbars — match the hand-drawn chrome around them.
 pub fn apply_kit(cx: &mut App) {
-    let ink: Hsla = theme::border().into();
+    let ink: Hsla = theme::text_color().into();
+    let border: Hsla = theme::border().into();
     let card: Hsla = theme::card().into();
     let paper: Hsla = theme::app_bg().into();
     let white: Hsla = theme::white().into();
@@ -226,11 +143,11 @@ pub fn apply_kit(cx: &mut App) {
         let colors = &mut kit.colors;
         colors.background = paper;
         colors.foreground = text;
-        colors.border = ink;
-        colors.input = ink;
+        colors.border = border;
+        colors.input = border;
         colors.ring = pink;
         colors.caret = ink;
-        colors.window_border = ink;
+        colors.window_border = border;
 
         colors.primary = pink;
         colors.primary_foreground = white;
@@ -257,9 +174,9 @@ pub fn apply_kit(cx: &mut App) {
         colors.tab_foreground = ink;
         colors.tab_bar = card;
         colors.title_bar = pink;
-        colors.title_bar_border = ink;
+        colors.title_bar_border = border;
         colors.status_bar = card;
-        colors.status_bar_border = ink;
+        colors.status_bar_border = border;
 
         colors.danger = danger;
         colors.danger_foreground = white;
@@ -272,12 +189,12 @@ pub fn apply_kit(cx: &mut App) {
         colors.list = card;
         colors.list_hover = pink_soft;
         colors.list_active = pink_soft;
-        colors.list_active_border = ink;
+        colors.list_active_border = border;
         colors.selection = pink_soft;
         colors.caret = ink;
 
         colors.scrollbar = card;
-        colors.scrollbar_thumb = ink;
+        colors.scrollbar_thumb = muted;
         colors.scrollbar_thumb_hover = pink;
 
         colors.slider_bar = pink;

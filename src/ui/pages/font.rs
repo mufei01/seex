@@ -7,6 +7,7 @@
 //! list.
 
 use gpui::*;
+use gpui_component::scroll::ScrollableElement;
 
 use crate::ui::app::{InputSlot, SeexUi};
 use crate::ui::components;
@@ -94,7 +95,8 @@ impl SeexUi {
                 .flex_col()
                 .w_full()
                 .h(px(PICKER_HEIGHT))
-                .overflow_y_scroll();
+                .overflow_y_scrollbar()
+                .pr(px(16.0));
 
             if matching.is_empty() {
                 list = list.child(components::empty_state(locale::t(

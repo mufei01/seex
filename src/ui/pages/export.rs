@@ -7,6 +7,7 @@
 //! export panel where it cannot cover anything.
 
 use gpui::*;
+use gpui_component::scroll::ScrollableElement;
 
 use crate::ui::app::{ColorSlot, FileDialogKind, HintArea, InputSlot, PathField, SeexUi};
 use crate::ui::locale::Lang;
@@ -192,7 +193,8 @@ impl SeexUi {
                 .id("failed-ids-scroll")
                 .w_full()
                 .max_h(px(72.0))
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .pr(px(16.0))
                 .child(chips),
         );
 
@@ -433,8 +435,17 @@ impl SeexUi {
             let Ok(state) = self.state.lock() else {
                 return;
             };
+            let ids = state.get_unique_ids();
+            // Custom parameters are one set of rows applied to every exported
+            // part, so they only make sense for a single part; with several
+            // queued they are not applied.
+            let custom_sch_params = if ids.len() > 1 {
+                crate::custom_params::CustomSchParams::default()
+            } else {
+                state.custom_sch_params.clone()
+            };
             crate::exporter::ExportRequest {
-                ids: state.get_unique_ids(),
+                ids,
                 target: state.export_target.clone(),
                 output_path: state.export_output_path.clone(),
                 mode: match state.export_target.as_str() {
@@ -452,6 +463,7 @@ impl SeexUi {
                 schematic_stroke_color: self.schematic_stroke_color,
                 schematic_fill_color: self.schematic_fill_color,
                 remove_model_logo: state.export_remove_model_logo,
+                custom_sch_params,
                 cadence_root: state.export_cadence_root.clone(),
                 allegro_product: state.export_allegro_product.clone(),
                 cadence_olb: symbol_library(&state.export_cadence_olb),
@@ -1024,6 +1036,77 @@ impl SeexUi {
                 cx,
             ));
 
+        // The custom schematic parameters: the switch decides whether the export
+        // uses the editor's rows, and the button opens the editor itself. They are
+        // one set of rows, so they only make sense for a single part: with several
+        // parts queued the feature is disabled.
+        let (custom_params_on, multiple) = self
+            .state
+            .lock()
+            .map(|state| (state.custom_sch_params.enabled, state.matched.len() > 1))
+            .unwrap_or((false, false));
+        let toggle = components::selectable(
+            "toggle-custom-params",
+            locale::t("Custom Parameters", "自定义参数"),
+            custom_params_on && !multiple,
+            cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                if multiple {
+                    return;
+                }
+                if let Ok(mut state) = this.state.lock() {
+                    let next = !state.custom_sch_params.enabled;
+                    state.custom_sch_params.enabled = next;
+                }
+                this.mark_config_dirty();
+                cx.notify();
+            }),
+        );
+        let toggle_element = if multiple {
+            toggle.opacity(0.5)
+        } else {
+            toggle
+        };
+        toggles = toggles
+            .child(components::hint(
+                toggle_element,
+                if multiple {
+                    locale::t(
+                        "Custom parameters are one set of rows: they are available only when a single part is ready to export.",
+                        "自定义参数只有一组行：仅在待导出单个器件时可用。",
+                    )
+                } else {
+                    locale::t(
+                        "Custom Parameters: while the switch is on and rows are set, the export writes the custom parameters only — the fetched ones are not imported; unset rows keep the fetched values",
+                        "自定义参数：开关打开且设置了参数行时，导出只写入自定义参数，不再导入网络参数；没有设置行时仍使用网络获取的参数",
+                    )
+                },
+                HintArea::ExportToggles,
+                cx,
+            ))
+            .child(components::hint(
+                components::button(
+                    "open-param-editor",
+                    locale::t("Edit Parameters…", "编辑参数…"),
+                    !multiple,
+                    cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                        this.open_param_editor(cx);
+                    }),
+                ),
+                if multiple {
+                    locale::t(
+                        "Available only when a single part is ready to export.",
+                        "仅在待导出单个器件时可用。",
+                    )
+                } else {
+                    locale::t(
+                        "Open the window that sets the custom parameters and the designator",
+                        "打开设置自定义参数与位号的窗口",
+                    )
+                },
+                HintArea::ExportToggles,
+                cx,
+            ));
+
         let mut body = div()
             .flex()
             .flex_col()
@@ -1099,7 +1182,28 @@ impl SeexUi {
                             "Export directory:",
                             "导出目录:",
                         )))
-                        .child(div().flex_1().child(components::form_input(&path_input)))
+                        .child(
+                            div()
+                                .id("export-path-drop")
+                                .flex_1()
+                                // Drop a folder (or path) from the file manager to set
+                                // the export directory.
+                                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                                    let Some(path) = paths.paths().first() else {
+                                        return;
+                                    };
+                                    let text = crate::monitor::normalize_path_string(
+                                        &path.to_string_lossy(),
+                                    );
+                                    if let Ok(mut state) = this.state.lock() {
+                                        state.set_export_output_path(text);
+                                    }
+                                    this.refresh_input(InputSlot::ExportPath);
+                                    this.mark_config_dirty();
+                                    cx.notify();
+                                }))
+                                .child(components::form_input(&path_input)),
+                        )
                         .child(components::button(
                             "browse-export-dir",
                             locale::t("Browse", "浏览"),
@@ -1171,7 +1275,8 @@ impl SeexUi {
                         .w_full()
                         .flex_1()
                         .min_h(px(0.0))
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
+                        .pr(px(16.0))
                         .child(body),
                 ),
         )

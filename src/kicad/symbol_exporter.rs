@@ -17,6 +17,11 @@ fn has_flat_symbol_content(symbol: &KiSymbol) -> bool {
         || !symbol.texts.is_empty()
 }
 
+/// Escape a property name or value for the quoted strings the file uses.
+fn escape_property(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 impl SymbolExporter {
     pub fn new(version: KicadVersion) -> Self {
         Self {
@@ -140,6 +145,23 @@ impl SymbolExporter {
             output.push_str(&format!("      (at 0 {:.2} 0)\n", y_low - field_offset_y));
             output.push_str("      (effects (font (size 1.27 1.27) ) hide)\n");
             output.push_str("    )\n");
+        }
+
+        // Extra property rows the user set on the Export page: written like the
+        // standard ones, hidden, after them.
+        for (name, value) in &symbol.extra_properties {
+            if name.trim().is_empty() {
+                continue;
+            }
+            field_offset_y += FIELD_OFFSET_INCREMENT;
+            output.push_str("    (property\n");
+            output.push_str(&format!("      \"{}\"\n", escape_property(name)));
+            output.push_str(&format!("      \"{}\"\n", escape_property(value)));
+            output.push_str(&format!("      (id {})\n", property_id));
+            output.push_str(&format!("      (at 0 {:.2} 0)\n", y_low - field_offset_y));
+            output.push_str("      (effects (font (size 1.27 1.27) ) hide)\n");
+            output.push_str("    )\n");
+            property_id += 1;
         }
 
         if symbol.units.is_empty() {
@@ -528,6 +550,7 @@ mod tests {
             manufacturer: String::new(),
             lcsc_id: String::new(),
             jlc_id: String::new(),
+            extra_properties: Vec::new(),
             units: vec![unit_with_pin("A1", "1"), unit_with_pin("B1", "2")],
             pins: Vec::new(),
             rectangles: Vec::new(),
@@ -560,6 +583,7 @@ mod tests {
             manufacturer: String::new(),
             lcsc_id: String::new(),
             jlc_id: String::new(),
+            extra_properties: Vec::new(),
             units: Vec::new(),
             pins: Vec::new(),
             rectangles: vec![KiRectangle {
@@ -595,6 +619,36 @@ mod tests {
         );
         assert!(output.matches("(fill (type background))").count() >= 3);
         assert!(!output.contains("(color 1 2 3"));
+    }
+
+    #[test]
+    fn v6_writes_the_extra_property_rows_after_the_standard_ones() {
+        let exporter = SymbolExporter::new(KicadVersion::V6);
+        let symbol = KiSymbol {
+            name: "Extras".to_string(),
+            reference: "U".to_string(),
+            value: "Extras".to_string(),
+            description: String::new(),
+            footprint: String::new(),
+            datasheet: String::new(),
+            manufacturer: String::new(),
+            lcsc_id: String::new(),
+            jlc_id: String::new(),
+            extra_properties: vec![("Voltage".to_string(), "5V".to_string())],
+            units: Vec::new(),
+            pins: Vec::new(),
+            rectangles: Vec::new(),
+            circles: Vec::new(),
+            arcs: Vec::new(),
+            polylines: Vec::new(),
+            texts: Vec::new(),
+        };
+
+        let output = exporter.export(&symbol).unwrap();
+        assert!(output.contains("\"Voltage\""));
+        assert!(output.contains("\"5V\""));
+        // Reference and Value are ids 0 and 1; the extra row follows them.
+        assert!(output.contains("(id 2)"));
     }
 
     fn unit_with_pin(name: &str, number: &str) -> KiSymbolUnit {

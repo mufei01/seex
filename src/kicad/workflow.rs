@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::custom_params::CustomSchParams;
 use crate::easyeda::{ComponentData, EasyedaApi};
 use crate::error::{AppError, EasyedaError, Result};
 use crate::kicad::{
@@ -32,6 +33,8 @@ pub struct KicadSingleOptions {
     pub library: KicadLibraryOptions,
     pub export: KicadExportOptions,
     pub english_metadata: bool,
+    /// User-set schematic library parameters applied before the export runs.
+    pub custom: CustomSchParams,
 }
 
 #[derive(Clone)]
@@ -47,6 +50,8 @@ pub struct KicadBatchOptions {
     /// there, which is what Altium's append flag means as well.
     pub append: bool,
     pub progress: Option<ExportProgressCallback>,
+    /// User-set schematic library parameters applied before the export runs.
+    pub custom: CustomSchParams,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +125,7 @@ pub async fn export_kicad_single(options: KicadSingleOptions) -> Result<KicadBat
         // there, which is how the CLI's --symbol-lib/--footprint-lib work.
         append: true,
         progress: None,
+        custom: options.custom,
     };
     export_kicad_batch(batch_options).await
 }
@@ -179,6 +185,7 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
     let semaphore = Arc::new(Semaphore::new(parallel));
     let done = Arc::new(AtomicUsize::new(skipped));
     let mut join_set = JoinSet::new();
+    let custom = options.custom.clone();
 
     for id in ids {
         let api = api.clone();
@@ -191,6 +198,7 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
         let progress = options.progress.clone();
         let done = Arc::clone(&done);
         let total = summary.total;
+        let custom = custom.clone();
         join_set.spawn(async move {
             let _permit = semaphore
                 .acquire_owned()
@@ -216,6 +224,7 @@ pub async fn export_kicad_batch(options: KicadBatchOptions) -> Result<KicadBatch
                     &export_options,
                     &model_status,
                     &id,
+                    &custom,
                 ),
             )
             .await
@@ -390,6 +399,7 @@ async fn export_one_kicad_component(
     options: &KicadExportOptions,
     model_status: &ModelStageStatus,
     lcsc_id: &str,
+    custom: &CustomSchParams,
 ) -> Result<KicadExportedComponent> {
     validate_lcsc_id(lcsc_id)?;
     let mut timings = KicadStageTimings::default();
@@ -404,7 +414,7 @@ async fn export_one_kicad_component(
 
     if options.targets_symbol() {
         let started = Instant::now();
-        convert_symbol(options, &component_data, manager, lcsc_id)?;
+        convert_symbol(options, &component_data, manager, lcsc_id, custom)?;
         timings.symbol = started.elapsed();
     }
     // The model is written first: its outline decides where EasyEDA's recorded centre sits
@@ -758,6 +768,7 @@ mod tests {
             continue_on_error: false,
             append: true,
             progress: None,
+            custom: Default::default(),
         };
 
         assert!(
@@ -819,6 +830,7 @@ mod tests {
             continue_on_error: false,
             append,
             progress: None,
+            custom: Default::default(),
         };
 
         // Nothing there yet: both modes may write.

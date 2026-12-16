@@ -5,6 +5,7 @@ use crate::cadence::{
     export_cadence_batch,
 };
 use crate::cli::KicadVersion;
+use crate::custom_params::CustomSchParams;
 use crate::kicad::{
     KicadBatchOptions, KicadBatchSummary, KicadExportOptions, KicadLibraryOptions,
     export_kicad_batch,
@@ -53,6 +54,8 @@ pub struct ExportRequest {
     pub cadence_new_library: bool,
     /// Rebuild downloaded 3D models without the EasyEDA logo (on by default).
     pub remove_model_logo: bool,
+    /// User-set schematic library parameters applied before the export runs.
+    pub custom_sch_params: CustomSchParams,
 }
 
 pub fn spawn_export(state: Arc<Mutex<MonitorState>>, req: ExportRequest) {
@@ -327,6 +330,7 @@ fn build_batch_options(
         schematic_fill_color: req.schematic_fill_color,
         models: Arc::clone(models),
         progress,
+        custom: req.custom_sch_params.clone(),
     }
 }
 
@@ -359,6 +363,7 @@ fn build_kicad_batch_options(
         continue_on_error: req.continue_on_error,
         append: req.append,
         progress,
+        custom: req.custom_sch_params.clone(),
     }
 }
 
@@ -384,6 +389,7 @@ fn build_cadence_batch_options(
         parallel: req.parallel.max(1),
         continue_on_error: req.continue_on_error,
         progress,
+        custom: req.custom_sch_params.clone(),
         cadence_root: non_empty(&req.cadence_root).map(PathBuf::from),
         allegro_product: non_empty(&req.allegro_product).map(str::to_string),
         paths: CadencePaths {
@@ -849,6 +855,7 @@ mod saved_config_export {
             cadence_keep_model_logo: config.cadence_keep_model_logo,
             cadence_new_library: config.cadence_new_library,
             remove_model_logo: config.remove_model_logo,
+            custom_sch_params: config.custom_sch_params.clone(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

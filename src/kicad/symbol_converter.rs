@@ -1,3 +1,4 @@
+use crate::custom_params::CustomSchParams;
 use crate::easyeda::{ComponentData, SymbolImporter};
 use crate::error::Result;
 use crate::kicad;
@@ -9,15 +10,17 @@ pub fn convert_symbol(
     component_data: &ComponentData,
     lib_manager: &LibraryManager,
     lcsc_id: &str,
+    custom: &CustomSchParams,
 ) -> Result<()> {
     // Use LCSC ID as unique identifier to prevent name collisions
     let component_name = format!("{}_{}", sanitize_name(&component_data.title), lcsc_id);
     let footprint_name = component_name.clone();
-    let ki_symbol = build_ki_symbol(
+    let mut ki_symbol = build_ki_symbol(
         component_data,
         &component_name,
         format!("{}:{}", lib_manager.footprint_lib_name(), footprint_name),
     )?;
+    apply_custom_parameters(&mut ki_symbol, custom);
 
     if ki_symbol.units.is_empty() {
         log::debug!("Converted symbol as a single KiCad unit");
@@ -49,6 +52,146 @@ pub fn convert_symbol(
     }
 
     Ok(())
+}
+
+/// Fold the user-set parameters into a symbol: the designator replaces the
+/// reference, a row whose name is one of the symbol's own properties replaces
+/// that property, and any other row travels as an extra property (written by the
+/// KiCad and Cadence exporters). Unset rows keep whatever the fetch brought.
+pub fn apply_custom_parameters(symbol: &mut kicad::KiSymbol, custom: &CustomSchParams) {
+    if !custom.is_active() {
+        return;
+    }
+    if let Some(designator) = custom.designator_override() {
+        symbol.reference = designator;
+    }
+    for (name, value) in custom.rows() {
+        match name.to_ascii_lowercase().as_str() {
+            "description" => symbol.description = value,
+            "manufacturer" => symbol.manufacturer = value,
+            "datasheet" => symbol.datasheet = value,
+            "value" => symbol.value = value,
+            "lcsc part" => symbol.lcsc_id = value,
+            "jlc part" => symbol.jlc_id = value,
+            // The reference and footprint links stay structural: the reference is
+            // the designator above, and the footprint link is built from the
+            // footprint library the symbol is exported into.
+            "reference" | "footprint" => {}
+            _ => {
+                if let Some(existing) = symbol
+                    .extra_properties
+                    .iter()
+                    .position(|(existing_name, _)| existing_name.eq_ignore_ascii_case(&name))
+                {
+                    symbol.extra_properties[existing].1 = value;
+                } else {
+                    symbol.extra_properties.push((name, value));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::custom_params::{CustomParameter, CustomSchParams};
+    use crate::kicad::KiSymbol;
+
+    fn empty_symbol() -> KiSymbol {
+        KiSymbol {
+            name: "Part_C1".to_string(),
+            reference: "U".to_string(),
+            value: "Part".to_string(),
+            description: String::new(),
+            footprint: "lib:Part_C1".to_string(),
+            datasheet: String::new(),
+            manufacturer: String::new(),
+            lcsc_id: String::new(),
+            jlc_id: String::new(),
+            extra_properties: Vec::new(),
+            units: Vec::new(),
+            pins: Vec::new(),
+            rectangles: Vec::new(),
+            circles: Vec::new(),
+            arcs: Vec::new(),
+            polylines: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_inactive_editor_changes_nothing() {
+        let mut symbol = empty_symbol();
+        let custom = CustomSchParams {
+            enabled: false,
+            designator: "R?".to_string(),
+            parameters: vec![CustomParameter {
+                name: "Voltage".to_string(),
+                value: "5V".to_string(),
+            }],
+        };
+        apply_custom_parameters(&mut symbol, &custom);
+        assert_eq!(symbol.reference, "U");
+        assert!(symbol.extra_properties.is_empty());
+    }
+
+    #[test]
+    fn the_designator_replaces_the_reference_and_known_names_replace_fields() {
+        let mut symbol = empty_symbol();
+        let custom = CustomSchParams {
+            enabled: true,
+            designator: "R?".to_string(),
+            parameters: vec![
+                CustomParameter {
+                    name: "Description".to_string(),
+                    value: "A resistor".to_string(),
+                },
+                CustomParameter {
+                    name: "Manufacturer".to_string(),
+                    value: "ACME".to_string(),
+                },
+            ],
+        };
+        apply_custom_parameters(&mut symbol, &custom);
+        assert_eq!(symbol.reference, "R?");
+        assert_eq!(symbol.description, "A resistor");
+        assert_eq!(symbol.manufacturer, "ACME");
+        // The structural footprint link is untouched.
+        assert_eq!(symbol.footprint, "lib:Part_C1");
+        assert!(symbol.extra_properties.is_empty());
+    }
+
+    #[test]
+    fn unknown_names_travel_as_extra_properties_and_duplicates_collapse() {
+        let mut symbol = empty_symbol();
+        let custom = CustomSchParams {
+            enabled: true,
+            designator: String::new(),
+            parameters: vec![
+                CustomParameter {
+                    name: "Voltage".to_string(),
+                    value: "3.3V".to_string(),
+                },
+                CustomParameter {
+                    name: "voltage".to_string(),
+                    value: "5V".to_string(),
+                },
+                CustomParameter {
+                    name: "Owner".to_string(),
+                    value: "me".to_string(),
+                },
+            ],
+        };
+        apply_custom_parameters(&mut symbol, &custom);
+        assert_eq!(
+            symbol.extra_properties,
+            vec![
+                ("Voltage".to_string(), "5V".to_string()),
+                ("Owner".to_string(), "me".to_string()),
+            ]
+        );
+    }
 }
 
 /// Convert EasyEDA symbol data into the EDA-neutral `KiSymbol` model.
@@ -96,6 +239,7 @@ pub fn build_ki_symbol(
         manufacturer: component_data.manufacturer.clone(),
         lcsc_id: component_data.lcsc_id.clone(),
         jlc_id: component_data.jlc_id.clone(),
+        extra_properties: Vec::new(),
         units,
         pins: common_unit.geometry.pins,
         rectangles: common_unit.geometry.rectangles,

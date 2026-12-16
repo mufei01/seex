@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::custom_params::CustomSchParams;
 use crate::extract::extract_lcsc_ids;
 
 pub type ExportProgressCallback = Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
@@ -88,6 +89,8 @@ pub struct MonitorState {
     pub export_cadence_new_library: bool,
     /// Rebuild downloaded 3D models without the EasyEDA logo.
     pub export_remove_model_logo: bool,
+    /// The user-set schematic library parameters applied before an export runs.
+    pub custom_sch_params: CustomSchParams,
     pub matched_save_path: String,
     pub bom_language: String,
     pub bom_running: bool,
@@ -133,6 +136,7 @@ impl MonitorState {
             export_cadence_keep_model_logo: false,
             export_cadence_new_library: false,
             export_remove_model_logo: true,
+            custom_sch_params: CustomSchParams::default(),
             matched_save_path: default_save_path("matched.csv"),
             bom_language: "chinese".to_string(),
             bom_running: false,

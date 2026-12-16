@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::custom_params::CustomSchParams;
+
 const CONFIG_FILENAME: &str = "export_config.json";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,6 +91,9 @@ pub struct ExportConfig {
     pub cadence_new_library: bool,
     /// Rebuild downloaded 3D models without the EasyEDA logo; on unless turned off.
     pub remove_model_logo: bool,
+    /// The user-set schematic library parameters the Export page switch turns on.
+    #[serde(default)]
+    pub custom_sch_params: CustomSchParams,
 }
 
 impl Default for ExportConfig {
@@ -121,6 +126,7 @@ impl Default for ExportConfig {
             cadence_keep_model_logo: false,
             cadence_new_library: false,
             remove_model_logo: true,
+            custom_sch_params: CustomSchParams::default(),
         }
     }
 }
