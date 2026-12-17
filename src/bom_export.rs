@@ -37,24 +37,31 @@ use crate::util::sanitize_filename;
 pub const SCHEMATIC_FOLDER: &str = "原理图库";
 pub const FOOTPRINT_FOLDER: &str = "封装库";
 pub const DATASHEET_FOLDER: &str = "规格书";
-pub const REFERENCE_TEMPLATE_PATH: &str = r"E:\MyDesktop\Desktop\BOM参考表.xlsx";
 
 /// The five parameter names written into every exported symbol. Their order is
 /// the order shown in the BOM page and in the generated library.
 pub const CUSTOM_PARAMETER_NAMES: [&str; 5] = ["层次", "尺寸规格", "料号", "物料描述", "重量"];
-pub const REFERENCE_PROMPT: &str = "提示（请保留第一行）：第一行是提示，第二行是实例，第三行起填写真实数据。四列依次为：A=层次，B=嘉立创编号，C=管脚号命名（输入英文字母，软件自动在末尾加 ?），D=自定义名称（料号,具体参数）。";
 
-const EXAMPLE_HIERARCHY: &str = "主板";
-const EXAMPLE_LCSC_ID: &str = "C2040";
-const EXAMPLE_ROW: [&str; 4] = [
-    EXAMPLE_HIERARCHY,
-    EXAMPLE_LCSC_ID,
-    "U",
-    "RP2040,ARM Cortex-M0+ 32 Bit 133MHz LQFP-56(7x7)",
+/// The reference BOM shown in the in-app guide. This is the single source of
+/// truth for both the displayed table and every generated reference workbook.
+pub const REFERENCE_HEADER_ROW: [&str; 5] = [
+    "层次(2：插件，3：贴片)",
+    "嘉立创编号",
+    "管脚号命名(例如端子为：J)",
+    "\"料号,物料描述\"，从PLM复制",
+    "备注",
 ];
+pub const REFERENCE_EXAMPLE_ROW: [&str; 5] = [
+    "3",
+    "C236751",
+    "U",
+    "20123923,贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)",
+    "示例，保持不动",
+];
+pub const REFERENCE_INPUT_ROW: [&str; 5] = ["", "", "", "", "<-从这里开始写"];
 
 /// One data row of the BOM workbook. `excel_row` is 1-based, so the first real
-/// input row is row 3; row 1 is the prompt and row 2 is the example, both are
+/// input row is row 3; row 1 is the header and row 2 is the example, both are
 /// skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BomImportRow {
@@ -174,7 +181,7 @@ pub fn split_custom_name(value: &str) -> Option<(String, String)> {
     Some((part_number, clean_text(detail)))
 }
 
-/// Reads the first worksheet. Row 1 is the prompt and row 2 is the example;
+/// Reads the first worksheet. Row 1 is the header and row 2 is the example;
 /// both are skipped, and rows from 3 onward are real input. Blank rows are
 /// ignored, any other invalid row is reported with its Excel row number.
 pub fn read_bom_excel(path: &Path) -> Result<Vec<BomImportRow>, String> {
@@ -254,7 +261,7 @@ pub fn read_bom_excel(path: &Path) -> Result<Vec<BomImportRow>, String> {
     }
     if rows.is_empty() {
         return Err(
-            "BOM Excel 没有可导入的数据：第一行是提示、第二行是实例，请从第三行开始填写"
+            "BOM Excel 没有可导入的数据：第一行是表头、第二行是示例，请从第三行开始填写"
                 .to_string(),
         );
     }
@@ -285,36 +292,13 @@ fn text_rows_have_pin_column(rows: &[Vec<String>]) -> bool {
         })
 }
 
-/// Path of the bundled/user-editable reference workbook. It is also the file
-/// opened by the `打开BOM参考表` button.
-pub fn reference_workbook_path() -> PathBuf {
-    PathBuf::from(REFERENCE_TEMPLATE_PATH)
-}
-
-/// Returns the fixed reference template. It is only generated when missing;
-/// an existing document (including one the user edited) is never overwritten.
-pub fn ensure_reference_workbook() -> Result<PathBuf, String> {
-    let path = reference_workbook_path();
-    ensure_reference_workbook_at(&path)?;
-    Ok(path)
-}
-
-fn ensure_reference_workbook_at(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        create_reference_workbook(path)?;
-    }
-    Ok(())
-}
-
-/// Copies the immutable reference template to a fresh, editable workbook on
-/// the user's Desktop. The template itself is never opened for writing here.
+/// Generates a fresh, editable workbook on the user's Desktop using the same
+/// layout as the in-app guide. This creates exactly one file: the copy.
 pub fn create_reference_working_copy() -> Result<PathBuf, String> {
-    let template = ensure_reference_workbook()?;
     let desktop = directories::UserDirs::new()
         .and_then(|dirs| dirs.desktop_dir().map(Path::to_path_buf))
-        .or_else(|| template.parent().map(Path::to_path_buf))
         .ok_or_else(|| "无法确定用户桌面文件夹".to_string())?;
-    working_copy_in(&template, &desktop)
+    working_copy_in(&desktop)
 }
 
 /// Test helper: puts the copy beside the supplied template.
@@ -322,10 +306,10 @@ fn working_copy_beside(template: &Path) -> Result<PathBuf, String> {
     let parent = template
         .parent()
         .ok_or_else(|| format!("参考表没有可用的上级目录：{}", template.display()))?;
-    working_copy_in(template, parent)
+    working_copy_in(parent)
 }
 
-fn working_copy_in(template: &Path, destination: &Path) -> Result<PathBuf, String> {
+fn working_copy_in(destination: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(destination).map_err(|error| {
         format!(
             "无法创建参考表副本目录「{}」：{error}",
@@ -346,86 +330,12 @@ fn working_copy_in(template: &Path, destination: &Path) -> Result<PathBuf, Strin
         if candidate.exists() {
             continue;
         }
-        fs::copy(template, &candidate).map_err(|error| {
-            format!(
-                "无法从参考表创建可编辑副本「{}」：{error}",
-                candidate.display()
-            )
-        })?;
-        if let Err(error) = upgrade_legacy_reference_copy(&candidate) {
-            let _ = fs::remove_file(&candidate);
-            return Err(error);
-        }
+        // Always build the copy from the canonical in-app layout. This keeps
+        // the first click correct even when an older template file exists.
+        create_reference_workbook(&candidate)?;
         return Ok(candidate);
     }
     Err("无法创建参考表副本：同名文件过多".to_string())
-}
-
-/// Older reference workbooks had no 管脚号命名 column. The canonical template
-/// is never edited; when such a template is copied, the copy gets the new
-/// column inserted at C (old custom-name column moves to D, notes to E).
-fn upgrade_legacy_reference_copy(path: &Path) -> Result<(), String> {
-    let rows = read_sheet_text_rows(path)?;
-    if text_rows_have_pin_column(&rows) {
-        return Ok(());
-    }
-    let header_format = Format::new()
-        .set_bold()
-        .set_align(FormatAlign::Center)
-        .set_align(FormatAlign::VerticalCenter)
-        .set_background_color(Color::RGB(0xFFD6E4))
-        .set_font_color(Color::RGB(0x2A2230))
-        .set_text_wrap();
-    let example_format = Format::new()
-        .set_text_wrap()
-        .set_font_color(Color::RGB(0x6B6270))
-        .set_background_color(Color::RGB(0xFFF6DA));
-    let body_format = Format::new().set_text_wrap();
-
-    let mut workbook = Workbook::new();
-    let sheet = workbook.add_worksheet();
-    sheet
-        .set_name("BOM导入")
-        .map_err(|error| error.to_string())?;
-    for (column, width) in [(0u16, 20.0), (1, 22.0), (2, 26.0), (3, 78.0), (4, 20.0)] {
-        sheet
-            .set_column_width(column, width)
-            .map_err(|error| error.to_string())?;
-    }
-    for (row_index, old) in rows.iter().enumerate() {
-        let mut upgraded = vec![
-            old.first().cloned().unwrap_or_default(),
-            old.get(1).cloned().unwrap_or_default(),
-            if row_index == 0 {
-                "管脚号命名(例如端子为：J)".to_string()
-            } else if row_index == 1 {
-                "U".to_string()
-            } else {
-                String::new()
-            },
-            old.get(2).cloned().unwrap_or_default(),
-        ];
-        upgraded.extend(old.iter().skip(3).cloned());
-        for (column, value) in upgraded.iter().enumerate() {
-            if value.is_empty() {
-                continue;
-            }
-            let format = if row_index == 0 {
-                &header_format
-            } else if row_index == 1 {
-                &example_format
-            } else {
-                &body_format
-            };
-            sheet
-                .write_string_with_format(row_index as u32, column as u16, value, format)
-                .map_err(|error| error.to_string())?;
-        }
-    }
-    workbook
-        .save(path)
-        .map(|_| ())
-        .map_err(|error| format!("无法升级参考表副本「{}」：{error}", path.display()))
 }
 
 pub fn create_reference_workbook(path: &Path) -> Result<(), String> {
@@ -434,7 +344,7 @@ pub fn create_reference_workbook(path: &Path) -> Result<(), String> {
             .map_err(|error| format!("无法创建参考表目录「{}」：{error}", parent.display()))?;
     }
     let mut workbook = Workbook::new();
-    let prompt_format = Format::new()
+    let header_format = Format::new()
         .set_bold()
         .set_align(FormatAlign::Center)
         .set_align(FormatAlign::VerticalCenter)
@@ -450,28 +360,22 @@ pub fn create_reference_workbook(path: &Path) -> Result<(), String> {
     sheet
         .set_name("BOM导入")
         .map_err(|error| error.to_string())?;
-    sheet
-        .set_column_width(0, 20)
-        .map_err(|error| error.to_string())?;
-    sheet
-        .set_column_width(1, 22)
-        .map_err(|error| error.to_string())?;
-    sheet
-        .set_column_width(2, 26)
-        .map_err(|error| error.to_string())?;
-    sheet
-        .set_column_width(3, 78)
-        .map_err(|error| error.to_string())?;
+    for (column, width) in [(0u16, 24.0), (1, 22.0), (2, 30.0), (3, 82.0), (4, 20.0)] {
+        sheet
+            .set_column_width(column, width)
+            .map_err(|error| error.to_string())?;
+    }
+    // Row 1: the exact header row shown in the in-app BOM guide.
+    for (column, text) in REFERENCE_HEADER_ROW.iter().enumerate() {
+        sheet
+            .write_string_with_format(0, column as u16, *text, &header_format)
+            .map_err(|error| error.to_string())?;
+    }
     sheet
         .set_row_height(0, 42)
         .map_err(|error| error.to_string())?;
-    // Row 1: prompt. It is merged over the four data columns so the full
-    // instruction is readable and must be kept by the user.
-    sheet
-        .merge_range(0, 0, 0, 3, REFERENCE_PROMPT, &prompt_format)
-        .map_err(|error| error.to_string())?;
-    // Row 2: a complete example of a real input row. Import skips this row.
-    for (column, text) in EXAMPLE_ROW.iter().enumerate() {
+    // Row 2: the complete example row. Import always skips it.
+    for (column, text) in REFERENCE_EXAMPLE_ROW.iter().enumerate() {
         sheet
             .write_string_with_format(1, column as u16, *text, &example_format)
             .map_err(|error| error.to_string())?;
@@ -479,13 +383,22 @@ pub fn create_reference_workbook(path: &Path) -> Result<(), String> {
     sheet
         .set_row_height(1, 30)
         .map_err(|error| error.to_string())?;
-    // Row 3 onward is real input. Leave the first editable row blank so the
-    // template only contains the prompt and the example.
-    for column in 0..4u16 {
-        sheet
-            .write_blank(2, column, &input_format)
-            .map_err(|error| error.to_string())?;
+    // Row 3 onward is real input. Leave the editable cells blank, with the
+    // note in column E pointing the user to the first input row.
+    for (column, text) in REFERENCE_INPUT_ROW.iter().enumerate() {
+        if text.is_empty() {
+            sheet
+                .write_blank(2, column as u16, &input_format)
+                .map_err(|error| error.to_string())?;
+        } else {
+            sheet
+                .write_string_with_format(2, column as u16, *text, &input_format)
+                .map_err(|error| error.to_string())?;
+        }
     }
+    sheet
+        .set_row_height(2, 24)
+        .map_err(|error| error.to_string())?;
     workbook
         .save(path)
         .map(|_| ())
@@ -945,21 +858,22 @@ mod tests {
     }
 
     #[test]
-    fn reference_workbook_has_prompt_example_and_input_from_row_three() {
+    fn reference_workbook_matches_the_in_app_guide_table() {
         let path = temp_path("reference");
         create_reference_workbook(&path).unwrap();
-        let mut workbook = open_workbook_auto(&path).unwrap();
-        let range = workbook.worksheet_range_at(0).unwrap().unwrap();
-        let rows: Vec<_> = range.rows().collect();
-        assert_eq!(cell_text(&rows[0][0]), REFERENCE_PROMPT);
-        assert_eq!(cell_text(&rows[1][0]), EXAMPLE_HIERARCHY);
-        assert_eq!(cell_text(&rows[1][1]), EXAMPLE_LCSC_ID);
-        assert_eq!(cell_text(&rows[1][2]), EXAMPLE_ROW[2]);
-        assert_eq!(cell_text(&rows[1][3]), EXAMPLE_ROW[3]);
-        assert!(
-            rows.get(2)
-                .is_none_or(|row| row.iter().all(|cell| matches!(cell, Data::Empty)))
-        );
+        let rows = read_sheet_text_rows(&path).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row_index, expected) in [
+            REFERENCE_HEADER_ROW,
+            REFERENCE_EXAMPLE_ROW,
+            REFERENCE_INPUT_ROW,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let actual: Vec<&str> = rows[row_index].iter().map(String::as_str).collect();
+            assert_eq!(actual, expected.as_slice(), "row {}", row_index + 1);
+        }
         let error = read_bom_excel(&path).unwrap_err();
         assert!(error.contains("第三行"), "{error}");
         fs::remove_file(path).unwrap();
@@ -979,7 +893,10 @@ mod tests {
         let copy = working_copy_beside(&template).unwrap();
         assert_ne!(copy, template);
         assert_eq!(fs::read(&template).unwrap(), before);
-        assert_eq!(fs::read(&copy).unwrap(), before);
+        assert_eq!(
+            read_sheet_text_rows(&copy).unwrap(),
+            read_sheet_text_rows(&template).unwrap()
+        );
         assert!(
             copy.file_name()
                 .unwrap()
@@ -992,31 +909,37 @@ mod tests {
         let second = working_copy_beside(&template).unwrap();
         assert_ne!(second, copy);
         assert_eq!(fs::read(&copy).unwrap(), b"user-edited-copy");
-        assert_eq!(fs::read(&second).unwrap(), before);
+        assert_eq!(
+            read_sheet_text_rows(&second).unwrap(),
+            read_sheet_text_rows(&template).unwrap()
+        );
         assert_eq!(fs::read(&template).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn existing_reference_template_is_never_overwritten() {
+    fn generating_a_reference_copy_creates_only_one_workbook() {
         let dir = std::env::temp_dir().join(format!(
-            "seex-bom-reference-existing-{}-{}",
+            "seex-bom-reference-only-copy-{}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let custom_template = dir.join("BOM参考表.xlsx");
-        fs::write(&custom_template, b"custom-reference-content").unwrap();
-        ensure_reference_workbook_at(&custom_template).unwrap();
-        assert_eq!(
-            fs::read(&custom_template).unwrap(),
-            b"custom-reference-content"
-        );
+        let copy = working_copy_in(&dir).unwrap();
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, vec![copy.file_name().unwrap().to_os_string()]);
+        let rows = read_sheet_text_rows(&copy).unwrap();
+        assert_eq!(rows[0], REFERENCE_HEADER_ROW);
+        assert_eq!(rows[1], REFERENCE_EXAMPLE_ROW);
+        assert_eq!(rows[2], REFERENCE_INPUT_ROW);
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn legacy_reference_copy_is_upgraded_to_four_columns_without_touching_template() {
+    fn working_copy_uses_the_guide_layout_even_with_a_legacy_template() {
         let dir = std::env::temp_dir().join(format!(
             "seex-bom-reference-legacy-{}-{}",
             std::process::id(),
@@ -1044,14 +967,17 @@ mod tests {
         let copy = working_copy_beside(&template).unwrap();
         assert_eq!(fs::read(&template).unwrap(), before);
         let rows = read_sheet_text_rows(&copy).unwrap();
-        assert!(rows[0][2].contains("管脚号命名"));
-        assert_eq!(rows[0][3], "\"料号,物料描述\"，从PLM复制");
-        assert_eq!(rows[1][2], "U");
-        assert_eq!(
-            rows[1][3],
-            "20123923,贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)"
-        );
-        assert_eq!(rows[1][4], "实例，保持不动");
+        for (row_index, expected) in [
+            REFERENCE_HEADER_ROW,
+            REFERENCE_EXAMPLE_ROW,
+            REFERENCE_INPUT_ROW,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let actual: Vec<&str> = rows[row_index].iter().map(String::as_str).collect();
+            assert_eq!(actual, expected.as_slice(), "row {}", row_index + 1);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

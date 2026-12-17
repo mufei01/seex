@@ -177,7 +177,7 @@ impl SeexUi {
                 self.bom_rows.clear();
                 self.bom_import_ok = true;
                 self.bom_import_message = Some(format!(
-                    "已生成参考 BOM：{copy_text}。每次生成都会创建新文件，不会覆盖上一次；填写第三行后请点“刷新预览”。"
+                    "已生成参考 BOM：{copy_text}。每次点击只生成这一份新文件，不会覆盖上一次；填写第三行后请点“刷新预览”。"
                 ));
                 self.mark_config_dirty();
                 if let Err(error) = crate::ui::files::open_file(&copy) {
@@ -616,36 +616,33 @@ impl SeexUi {
             .child(letters_row)
             .child(guide_row(
                 "1",
-                locale::t("层次(2：插件，3：贴片)", "层次(2：插件，3：贴片)"),
-                locale::t("嘉立创编号", "嘉立创编号"),
-                locale::t("管脚号命名(例如端子为：J)", "管脚号命名(例如端子为：J)"),
-                locale::t("\"料号,物料描述\"，从PLM复制", "“料号,物料描述”，从PLM复制"),
-                locale::t("备注", "备注"),
+                bom_export::REFERENCE_HEADER_ROW[0],
+                bom_export::REFERENCE_HEADER_ROW[1],
+                bom_export::REFERENCE_HEADER_ROW[2],
+                bom_export::REFERENCE_HEADER_ROW[3],
+                bom_export::REFERENCE_HEADER_ROW[4],
                 header_fill,
                 header_color,
                 true,
             ))
             .child(guide_row(
                 "2",
-                "3",
-                "C236751",
-                "U",
-                locale::t(
-                    "20123923,贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)",
-                    "20123923,贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)",
-                ),
-                locale::t("示例，保持不动", "示例，保持不动"),
+                bom_export::REFERENCE_EXAMPLE_ROW[0],
+                bom_export::REFERENCE_EXAMPLE_ROW[1],
+                bom_export::REFERENCE_EXAMPLE_ROW[2],
+                bom_export::REFERENCE_EXAMPLE_ROW[3],
+                bom_export::REFERENCE_EXAMPLE_ROW[4],
                 example_fill,
                 header_color,
                 false,
             ))
             .child(guide_row(
                 "3",
-                "",
-                "",
-                "",
-                "",
-                locale::t("<-从这里开始写", "<-从这里开始写"),
+                bom_export::REFERENCE_INPUT_ROW[0],
+                bom_export::REFERENCE_INPUT_ROW[1],
+                bom_export::REFERENCE_INPUT_ROW[2],
+                bom_export::REFERENCE_INPUT_ROW[3],
+                bom_export::REFERENCE_INPUT_ROW[4],
                 input_fill,
                 theme::text_color(),
                 false,
