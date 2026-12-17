@@ -437,14 +437,10 @@ impl SeexUi {
                 return;
             };
             let ids = state.get_unique_ids();
-            // Custom parameters are one set of rows applied to every exported
-            // part, so they only make sense for a single part; with several
-            // queued they are not applied.
-            let custom_sch_params = if ids.len() > 1 {
-                crate::custom_params::CustomSchParams::default()
-            } else {
-                state.custom_sch_params.clone()
-            };
+            // Custom parameters now belong to BOM export mode, where each
+            // imported row carries its own five values. The ordinary export
+            // always uses the fetched parameters and has no one-part limit.
+            let custom_sch_params = crate::custom_params::CustomSchParams::default();
             crate::exporter::ExportRequest {
                 ids,
                 target: state.export_target.clone(),
@@ -1068,77 +1064,6 @@ impl SeexUi {
                     "Remove 3D logo: rebuild 3D models without the EasyEDA logo; a model it cannot be removed from is exported as it is and listed",
                     "去除 3D 标志：重建 3D 模型并去除 EasyEDA 标志；无法去除的模型按原样导出并列出",
                 ),
-                HintArea::ExportToggles,
-                cx,
-            ));
-
-        // The custom schematic parameters: the switch decides whether the export
-        // uses the editor's rows, and the button opens the editor itself. They are
-        // one set of rows, so they only make sense for a single part: with several
-        // parts queued the feature is disabled.
-        let (custom_params_on, multiple) = self
-            .state
-            .lock()
-            .map(|state| (state.custom_sch_params.enabled, state.matched.len() > 1))
-            .unwrap_or((false, false));
-        let toggle = components::selectable(
-            "toggle-custom-params",
-            locale::t("Custom Parameters", "自定义参数"),
-            custom_params_on && !multiple,
-            cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                if multiple {
-                    return;
-                }
-                if let Ok(mut state) = this.state.lock() {
-                    let next = !state.custom_sch_params.enabled;
-                    state.custom_sch_params.enabled = next;
-                }
-                this.mark_config_dirty();
-                cx.notify();
-            }),
-        );
-        let toggle_element = if multiple {
-            toggle.opacity(0.5)
-        } else {
-            toggle
-        };
-        toggles = toggles
-            .child(components::hint(
-                toggle_element,
-                if multiple {
-                    locale::t(
-                        "Custom parameters are one set of rows: they are available only when a single part is ready to export.",
-                        "自定义参数只有一组行：仅在待导出单个器件时可用。",
-                    )
-                } else {
-                    locale::t(
-                        "Custom Parameters: while the switch is on and rows are set, the export writes the custom parameters only — the fetched ones are not imported; unset rows keep the fetched values",
-                        "自定义参数：开关打开且设置了参数行时，导出只写入自定义参数，不再导入网络参数；没有设置行时仍使用网络获取的参数",
-                    )
-                },
-                HintArea::ExportToggles,
-                cx,
-            ))
-            .child(components::hint(
-                components::button(
-                    "open-param-editor",
-                    locale::t("Edit Parameters…", "编辑参数…"),
-                    !multiple,
-                    cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                        this.open_param_editor(cx);
-                    }),
-                ),
-                if multiple {
-                    locale::t(
-                        "Available only when a single part is ready to export.",
-                        "仅在待导出单个器件时可用。",
-                    )
-                } else {
-                    locale::t(
-                        "Open the window that sets the custom parameters and the designator",
-                        "打开设置自定义参数与位号的窗口",
-                    )
-                },
                 HintArea::ExportToggles,
                 cx,
             ));

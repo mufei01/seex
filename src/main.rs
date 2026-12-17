@@ -8,6 +8,7 @@
 mod altium;
 mod batch;
 mod bom;
+mod bom_export;
 mod cadence;
 mod cli;
 mod config;
@@ -16,6 +17,7 @@ mod easyeda;
 mod error;
 mod exporter;
 mod extract;
+mod ibom;
 mod kicad;
 mod lceda;
 mod lcsc;

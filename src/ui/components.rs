@@ -531,6 +531,29 @@ pub fn status_box(text: impl Into<SharedString>, accent: Rgba) -> impl IntoEleme
     status_box_shape(accent).child(text.into())
 }
 
+/// A status message inside a page (not the fixed-height status bar) that grows
+/// vertically and wraps when a path or explanation is longer than the row.
+pub fn status_box_wrapping(text: impl Into<SharedString>, accent: Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .w_full()
+        .min_h(px(34.0))
+        .px(px(14.0))
+        .py(px(7.0))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(accent)
+        .border(px(theme::BORDER_SM))
+        .border_color(theme::border())
+        .shadow(theme::shadow_sm())
+        .font(fonts::display_font())
+        .text_size(px(theme::scaled_font(23.0)))
+        .text_color(theme::white())
+        .whitespace_normal()
+        .child(text.into())
+}
+
 /// The same box as a button, for the one thing in the bar that is worth
 /// clicking: it looks identical, and lifts a little under the pointer so the
 /// click is discoverable.

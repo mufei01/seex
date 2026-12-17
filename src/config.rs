@@ -14,7 +14,6 @@ pub struct AppConfig {
     pub export: ExportConfig,
     pub monitor: MonitorConfig,
     pub ui_language: String,
-    pub show_donate: bool,
     pub theme: String,
     /// The Roman-script face chosen on the Font page; `None` keeps the
     /// platform's own UI face.
@@ -29,7 +28,6 @@ impl Default for AppConfig {
             export: ExportConfig::default(),
             monitor: MonitorConfig::default(),
             ui_language: "english".to_string(),
-            show_donate: true,
             theme: "pink".to_string(),
             latin_font: None,
             han_font: None,
@@ -98,6 +96,30 @@ pub struct ExportConfig {
     /// The user-set schematic library parameters the Export page switch turns on.
     #[serde(default)]
     pub custom_sch_params: CustomSchParams,
+    /// BOM export mode's EDA target (Altium or KiCad), workbook path and output folder.
+    #[serde(default = "default_bom_target")]
+    pub bom_target: String,
+    #[serde(default)]
+    pub bom_excel_path: String,
+    #[serde(default = "default_bom_output_path")]
+    pub bom_output_path: String,
+    /// Standalone Interactive HTML BOM page: PCB file and export folder.
+    #[serde(default)]
+    pub wave_pcb_path: String,
+    #[serde(default = "default_wave_output_path")]
+    pub wave_output_path: String,
+}
+
+fn default_bom_target() -> String {
+    "altium".to_string()
+}
+
+fn default_bom_output_path() -> String {
+    "bom_export".to_string()
+}
+
+fn default_wave_output_path() -> String {
+    "soldering_map".to_string()
 }
 
 impl Default for ExportConfig {
@@ -131,6 +153,11 @@ impl Default for ExportConfig {
             cadence_new_library: false,
             remove_model_logo: true,
             custom_sch_params: CustomSchParams::default(),
+            bom_target: default_bom_target(),
+            bom_excel_path: String::new(),
+            bom_output_path: default_bom_output_path(),
+            wave_pcb_path: String::new(),
+            wave_output_path: default_wave_output_path(),
         }
     }
 }

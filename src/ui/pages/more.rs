@@ -1,9 +1,5 @@
-//! Settings panels: appearance (theme, language, keep-on-top) on the left, and
-//! about & updates (version, GitHub star, donation QR) on the right.
-//!
-//! The donation QR lives inside the About panel itself, right under its
-//! toggle, so turning it on shows the code where the pointer already is
-//! instead of at the bottom of a long page.
+//! Settings panels: appearance (theme, language) on the left, and about,
+//! updates and the two author links on the right.
 
 use gpui::*;
 
@@ -13,10 +9,10 @@ use crate::ui::{components, theme};
 
 const BODY: f32 = 20.0;
 const SMALL: f32 = 14.0;
-const DONATION_HEIGHT: f32 = 340.0;
-
-/// The repository users are sent to for the Star button.
-pub const REPO_URL: &str = "https://github.com/kurveno/seex";
+/// The original seex author's project.
+pub const ORIGINAL_AUTHOR_URL: &str = "https://github.com/kurveno/seex";
+/// This fork/version's author, 沐飞.
+pub const CURRENT_AUTHOR_URL: &str = "https://github.com/mufei01/seex";
 
 /// The six comic themes, from the collage art the skin is drawn from.
 const PRESETS: [(&str, &str, &str); 6] = theme::PRESETS;
@@ -110,8 +106,8 @@ impl SeexUi {
         .into_any_element()
     }
 
-    /// About & updates: version check, the GitHub star button and the donation
-    /// QR right under its toggle.
+    /// About & updates: version check and links to the original author and the
+    /// author of this modified version.
     pub(crate) fn about_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let update = self
             .update_state
@@ -276,47 +272,42 @@ impl SeexUi {
             }
         }
 
-        // Donation QR: the toggle and the code live together, so switching it
-        // on shows the code right where the user is looking.
-        body = body.child(components::hint(
-            components::selectable(
-                "toggle-donate",
-                locale::t("Show donation QR code", "显示赞助二维码"),
-                self.show_donate,
-                cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                    this.show_donate = !this.show_donate;
-                    this.mark_config_dirty();
-                    cx.notify();
-                }),
-            ),
-            locale::t(
-                "Show or hide the donation QR code right here",
-                "在这里显示或隐藏赞助二维码",
-            ),
-            crate::ui::app::HintArea::StatusBar,
-            cx,
-        ));
-        if self.show_donate {
-            body = body.child(
+        body = body
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(SMALL))
+                    .text_color(theme::muted())
+                    .child(locale::t("Credits", "作者与致谢")),
+            )
+            .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .w_full()
-                    .gap(px(6.0))
-                    .child(
-                        img(self.donation_code.clone())
-                            .h(px(DONATION_HEIGHT))
-                            .w(px(DONATION_HEIGHT * self.donation_aspect)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SMALL))
-                            .text_color(theme::muted())
-                            .child(locale::t("Scan to support seex", "扫码支持 seex")),
-                    ),
+                    .gap(px(10.0))
+                    .child(components::button(
+                        "follow-original-author",
+                        locale::t(
+                            "Please follow original author kurveno",
+                            "请关注原作者 kurveno",
+                        ),
+                        true,
+                        cx.listener(|_this, _event: &ClickEvent, _window, cx| {
+                            cx.open_url(ORIGINAL_AUTHOR_URL);
+                        }),
+                    ))
+                    .child(components::button(
+                        "follow-current-author",
+                        locale::t("Project author: 沐飞", "本项目作者：沐飞"),
+                        true,
+                        cx.listener(|_this, _event: &ClickEvent, _window, cx| {
+                            cx.open_url(CURRENT_AUTHOR_URL);
+                        }),
+                    )),
             );
-        }
 
         components::section_fill(body).into_any_element()
     }

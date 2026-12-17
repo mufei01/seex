@@ -91,6 +91,13 @@ pub struct MonitorState {
     pub export_remove_model_logo: bool,
     /// The user-set schematic library parameters applied before an export runs.
     pub custom_sch_params: CustomSchParams,
+    /// BOM export mode: target, workbook path and output root.
+    pub bom_target: String,
+    pub bom_excel_path: String,
+    pub bom_output_path: String,
+    /// Standalone soldering-map page: PCB file and output folder.
+    pub wave_pcb_path: String,
+    pub wave_output_path: String,
     pub matched_save_path: String,
     pub bom_language: String,
     /// Folder the Models page saves downloaded STEP models into.
@@ -139,6 +146,11 @@ impl MonitorState {
             export_cadence_new_library: false,
             export_remove_model_logo: true,
             custom_sch_params: CustomSchParams::default(),
+            bom_target: "altium".to_string(),
+            bom_excel_path: String::new(),
+            bom_output_path: "bom_export".to_string(),
+            wave_pcb_path: String::new(),
+            wave_output_path: "soldering_map".to_string(),
             matched_save_path: default_save_path("matched.csv"),
             bom_language: "chinese".to_string(),
             model_download_path: default_save_path("models"),

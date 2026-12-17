@@ -1,11 +1,11 @@
 //! User-set schematic library parameters, applied on top of the parameters a
 //! fetch brings back from EasyEDA / LCSC before an export runs.
 //!
-//! The Export page carries a switch and an editor for these rows: a designator
-//! that replaces the fetched one, and parameter rows (name + value). While the
-//! switch is on and the editor holds rows, the fetched parameter list is not
-//! imported at all — the export writes the custom rows only. With nothing set,
-//! the export behaves exactly as before and uses the fetched values.
+//! BOM export mode builds one of these sets for every imported workbook row:
+//! the five rows are 层次, 尺寸规格, 料号, 物料描述 and 重量. The ordinary Export
+//! page no longer owns a shared editor, so custom rows are no longer limited to
+//! a single part. The overlay helper stays generic so other callers (and the
+//! existing back ends) can keep supplying any rows they need.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +18,7 @@ pub struct CustomParameter {
     pub value: String,
 }
 
-/// Everything the editor holds. `enabled` is the Export page switch; the two
-/// fields below are what the switch turns on and off.
+/// One parameter set. `enabled` says whether an export uses the rows at all.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSchParams {
     /// Whether an export uses these rows at all.

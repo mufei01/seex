@@ -51,6 +51,45 @@ pub fn open_folder(path: &str) -> Result<(), String> {
     }
 }
 
+/// Opens a generated file (the BOM reference workbook or the soldering-map
+/// HTML) with the desktop's default application.
+pub fn open_file(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(path.display().to_string());
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let native = absolute.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &native])
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&absolute)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&absolute)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = absolute;
+        Ok(())
+    }
+}
+
 /// Resolves what folder a path box should open. A folder value opens itself; a
 /// file value (a BOM CSV, a library file, ...) opens the folder that contains
 /// it. `file_field` says the box normally holds a file, so a not-yet-existing

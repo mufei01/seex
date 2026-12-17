@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use gpui::*;
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::scroll::{ScrollableElement, ScrollbarMode};
+use gpui_component::scroll::ScrollbarMode;
 use gpui_component::{InteractiveElementExt as _, Root, Theme as KitTheme, ThemeMode};
 
 use crate::config::{AppConfig, ExportConfig, MonitorConfig};
@@ -41,6 +41,10 @@ const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 pub enum Page {
     Monitor,
     Export,
+    /// BOM workbook import: several parts, five fixed parameters, three folders.
+    BomExport,
+    /// Standalone PCB → Interactive HTML BOM / soldering map.
+    WaveBom,
     Settings,
     /// The library viewer: the symbols, footprints and 3D models an export
     /// produced, linked into one component each.
@@ -70,8 +74,6 @@ pub enum InputSlot {
     CadencePadstacks,
     /// STEP model folder.
     CadenceModels,
-    /// The custom designator in the custom-parameter editor.
-    CustomDesignator,
     /// The designator box of the Altium device editor.
     AltiumDesignator,
     /// The comment box of the Altium device editor.
@@ -80,6 +82,16 @@ pub enum InputSlot {
     AltiumDescription,
     /// The folder the Models page saves downloaded STEP files into.
     ModelPath,
+    /// BOM workbook selected for BOM export mode.
+    BomExcelPath,
+    /// Root folder of the three BOM output folders.
+    BomOutputPath,
+    /// Altium .PcbDoc selected for the standalone soldering map.
+    WavePcbPath,
+    /// Folder the soldering-map HTML is written into.
+    WaveOutputPath,
+    /// Library viewer: fuzzy name search in the left entry list.
+    LibrarySearch,
 }
 
 /// The two text boxes of one parameter row in the custom-parameter editor,
@@ -179,6 +191,14 @@ pub enum FileDialogKind {
     PickFootprintLibFile,
     /// The folder the Models page downloads STEP files into.
     PickModelFolder,
+    /// BOM export mode: choose the Excel workbook.
+    PickBomExcel,
+    /// BOM export mode: choose the root output folder.
+    PickBomOutputFolder,
+    /// Soldering map: choose the .PcbDoc source file.
+    PickPcbFile,
+    /// Soldering map: choose the output folder.
+    PickWaveOutputFolder,
 }
 
 impl FileDialogKind {
@@ -190,6 +210,8 @@ impl FileDialogKind {
                 | FileDialogKind::PickOlb
                 | FileDialogKind::PickSchLibFile
                 | FileDialogKind::PickFootprintLibFile
+                | FileDialogKind::PickBomExcel
+                | FileDialogKind::PickPcbFile
         )
     }
 }
@@ -301,10 +323,6 @@ pub struct SeexUi {
     /// Brief name / category / package / parameter cache for matched parts.
     pub part_metadata: Arc<Mutex<PartMetadataState>>,
     _monitor: MonitorHandle,
-    /// The donation code — one image covering both payment apps — decoded once
-    /// from the embedded PNG.
-    pub donation_code: Arc<Image>,
-    pub donation_aspect: f32,
     pub page: Page,
     pub pin_on_top: bool,
     /// Collect page: the clipboard history drawer is shown.
@@ -322,7 +340,6 @@ pub struct SeexUi {
     pub update_state: Arc<Mutex<UpdateState>>,
     /// When the next background update check falls due.
     next_update_check: Instant,
-    pub show_donate: bool,
     pub theme_preset: String,
     pub schematic_stroke_color: [u8; 3],
     /// `None` is the "no colour" fill: the symbol body keeps its outline and is
@@ -374,11 +391,6 @@ pub struct SeexUi {
     pub mono_family: SharedString,
     /// Why the last attempt to bind a Cadence folder failed.
     pub cadence_bind_error: Option<String>,
-    /// The custom-parameter editor window is open.
-    pub show_param_editor: bool,
-    /// One pair of text boxes per parameter row, keyed by row index; cleared
-    /// whenever the rows change so every box is re-seeded from the state.
-    param_row_inputs: HashMap<usize, ParamRowInputs>,
     /// The schematic library file the viewer has picked; empty until one is.
     pub library_sch_path: String,
     /// The footprint library file matched against it; empty until one is.
@@ -417,6 +429,20 @@ pub struct SeexUi {
     pub altium_edit_rows: Vec<(String, String)>,
     /// One pair of text boxes per Altium edited row, keyed by row index.
     pub(crate) altium_edit_inputs: HashMap<usize, ParamRowInputs>,
+    /// Rows parsed from the BOM Excel workbook, refreshed by Import.
+    pub bom_rows: Vec<crate::bom_export::BomImportRow>,
+    /// Result of the most recent BOM workbook read.
+    pub bom_import_message: Option<String>,
+    pub bom_import_ok: bool,
+    /// The workbook path the current preview was loaded from. A newly chosen
+    /// file resets the export path to that file's directory.
+    pub bom_excel_loaded_path: String,
+    /// The PCB path the soldering-map output path was last aligned to.
+    pub wave_pcb_loaded_path: String,
+    /// Worker state of the BOM export mode.
+    pub bom_run: Arc<Mutex<crate::bom_export::BomRunState>>,
+    /// Worker state of the soldering-map HTML generator.
+    pub ibom_run: Arc<Mutex<crate::ibom::IbomRunState>>,
 }
 
 pub fn app_title() -> String {
@@ -632,6 +658,8 @@ impl SeexUi {
         let mut initial = MonitorState::new();
         apply_config_to_state(&config, &mut initial);
         initial.set_keyword(build_keyword(true, true));
+        let configured_bom_excel_path = initial.bom_excel_path.clone();
+        let configured_wave_pcb_path = initial.wave_pcb_path.clone();
 
         let state = Arc::new(Mutex::new(initial));
         let monitor = MonitorHandle::spawn(Arc::clone(&state));
@@ -687,11 +715,6 @@ impl SeexUi {
             },
         );
 
-        let (donation_code, donation_aspect) = load_donation(
-            include_bytes!("../../assets/donate/donation_code.png").to_vec(),
-            ImageFormat::Png,
-        );
-
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -713,8 +736,6 @@ impl SeexUi {
             model_download: Arc::new(Mutex::new(ModelDownloadState::default())),
             part_metadata: Arc::new(Mutex::new(PartMetadataState::default())),
             _monitor: monitor,
-            donation_code,
-            donation_aspect,
             page: Page::Monitor,
             pin_on_top: false,
             show_history: false,
@@ -725,7 +746,6 @@ impl SeexUi {
             last_theme_check: Instant::now(),
             update_state: Arc::new(Mutex::new(UpdateState::default())),
             next_update_check: Instant::now() + UPDATE_CHECK_DELAY,
-            show_donate: config.show_donate,
             theme_preset: theme::normalize_theme_name(&config.theme),
             schematic_stroke_color: config.export.schematic_stroke_color,
             schematic_fill_color: config.export.schematic_fill_color,
@@ -761,8 +781,6 @@ impl SeexUi {
             font_names,
             mono_family,
             cadence_bind_error: None,
-            show_param_editor: false,
-            param_row_inputs: HashMap::new(),
             library_sch_path: String::new(),
             library_fp_path: String::new(),
             matched_footprint: None,
@@ -781,6 +799,13 @@ impl SeexUi {
             altium_edit_description: String::new(),
             altium_edit_rows: Vec::new(),
             altium_edit_inputs: HashMap::new(),
+            bom_rows: Vec::new(),
+            bom_import_message: None,
+            bom_import_ok: false,
+            bom_excel_loaded_path: configured_bom_excel_path,
+            wave_pcb_loaded_path: configured_wave_pcb_path,
+            bom_run: Arc::new(Mutex::new(crate::bom_export::BomRunState::default())),
+            ibom_run: Arc::new(Mutex::new(crate::ibom::IbomRunState::default())),
         }
     }
 
@@ -934,120 +959,6 @@ impl SeexUi {
         }
     }
 
-    /// Opens the custom-parameter editor window over the page.
-    pub fn open_param_editor(&mut self, cx: &mut Context<Self>) {
-        self.show_param_editor = true;
-        // Every box is re-seeded from the state, so the window always shows what
-        // is saved rather than boxes left over from an earlier edit.
-        self.param_row_inputs.clear();
-        cx.notify();
-    }
-
-    /// Closes the custom-parameter editor window.
-    pub fn close_param_editor(&mut self, cx: &mut Context<Self>) {
-        self.show_param_editor = false;
-        self.param_row_inputs.clear();
-        cx.notify();
-    }
-
-    /// Appends an empty parameter row; the boxes below it are re-seeded.
-    pub fn add_param_row(&mut self, cx: &mut Context<Self>) {
-        if let Ok(mut state) = self.state.lock() {
-            state
-                .custom_sch_params
-                .parameters
-                .push(crate::custom_params::CustomParameter::default());
-        }
-        self.param_row_inputs.clear();
-        self.mark_config_dirty();
-        cx.notify();
-    }
-
-    /// Removes the row at `index`; every box is re-seeded afterwards so the rows
-    /// below it keep writing to the right one.
-    pub fn remove_param_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Ok(mut state) = self.state.lock() {
-            if index < state.custom_sch_params.parameters.len() {
-                state.custom_sch_params.parameters.remove(index);
-            }
-        }
-        self.param_row_inputs.clear();
-        self.mark_config_dirty();
-        cx.notify();
-    }
-
-    /// The name and value boxes of parameter row `index`, created the first time
-    /// the editor draws that row.
-    pub fn param_row_inputs(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (Entity<InputState>, Entity<InputState>) {
-        if let Some(row) = self.param_row_inputs.get(&index) {
-            return (row.name.clone(), row.value.clone());
-        }
-        let (name, value) = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.custom_sch_params.parameters.get(index).cloned())
-            .map(|parameter| (parameter.name, parameter.value))
-            .unwrap_or_default();
-        let name_input = cx.new(|cx| InputState::new(window, cx).default_value(name));
-        let value_input = cx.new(|cx| InputState::new(window, cx).default_value(value));
-        let name_subscription = cx.subscribe_in(
-            &name_input,
-            window,
-            move |this, _input, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.param_row_changed(index, cx);
-                }
-            },
-        );
-        let value_subscription = cx.subscribe_in(
-            &value_input,
-            window,
-            move |this, _input, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.param_row_changed(index, cx);
-                }
-            },
-        );
-        self._input_subscriptions.push(name_subscription);
-        self._input_subscriptions.push(value_subscription);
-        self.param_row_inputs.insert(
-            index,
-            ParamRowInputs {
-                name: name_input.clone(),
-                value: value_input.clone(),
-            },
-        );
-        (name_input, value_input)
-    }
-
-    /// Folds an edited row box back into the state the export reads.
-    fn param_row_changed(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (name, value) = self
-            .param_row_inputs
-            .get(&index)
-            .map(|row| {
-                (
-                    row.name.read(cx).value().to_string(),
-                    row.value.read(cx).value().to_string(),
-                )
-            })
-            .unwrap_or_default();
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(parameter) = state.custom_sch_params.parameters.get_mut(index) {
-                parameter.name = name;
-                parameter.value = value;
-            }
-        }
-        self.mark_config_dirty();
-        cx.notify();
-    }
-
     /// The colour a swatch shows, or `None` for the fill's "no colour".
     pub fn color_of(&self, slot: ColorSlot) -> Option<[u8; 3]> {
         slot.color(self)
@@ -1081,6 +992,10 @@ impl SeexUi {
                 self.schematic_fill_hex.clone(),
             ),
             InputSlot::FontSearch => (locale::t("Search fonts", "搜索字体"), String::new()),
+            InputSlot::LibrarySearch => (
+                locale::t("Search names (fuzzy)", "按名称搜索（支持模糊）"),
+                String::new(),
+            ),
             InputSlot::CadenceRoot => (
                 locale::t(
                     "Use Browse to bind, e.g. D:\\Cadence\\SPB_26.1",
@@ -1111,10 +1026,6 @@ impl SeexUi {
                 locale::t("e.g. D:\\Libs\\3D_Models", "例如 D:\\Libs\\3D_Models"),
                 field(|state| state.export_cadence_model_dir.clone()),
             ),
-            InputSlot::CustomDesignator => (
-                locale::t("e.g. R?", "例如 R?"),
-                field(|state| state.custom_sch_params.designator.clone()),
-            ),
             InputSlot::AltiumDesignator => (
                 locale::t("e.g. R?", "例如 R?"),
                 self.altium_edit_designator.clone(),
@@ -1130,6 +1041,25 @@ impl SeexUi {
             InputSlot::ModelPath => (
                 locale::t("Model download folder", "模型下载目录"),
                 field(|state| state.model_download_path.clone()),
+            ),
+            InputSlot::BomExcelPath => (
+                locale::t("BOM Excel workbook (.xlsx)", "BOM Excel 表格（.xlsx）"),
+                field(|state| state.bom_excel_path.clone()),
+            ),
+            InputSlot::BomOutputPath => (
+                locale::t("BOM export directory", "BOM 导出目录"),
+                field(|state| state.bom_output_path.clone()),
+            ),
+            InputSlot::WavePcbPath => (
+                locale::t(
+                    "Altium PCB document (.PcbDoc)",
+                    "Altium PCB 文件（.PcbDoc）",
+                ),
+                field(|state| state.wave_pcb_path.clone()),
+            ),
+            InputSlot::WaveOutputPath => (
+                locale::t("Soldering-map export directory", "焊接图导出目录"),
+                field(|state| state.wave_output_path.clone()),
             ),
         }
     }
@@ -1202,14 +1132,33 @@ impl SeexUi {
                 cx.notify();
                 return;
             }
+            InputSlot::LibrarySearch => {
+                cx.notify();
+                return;
+            }
             InputSlot::ModelPath => {
                 if let Ok(mut state) = self.state.lock() {
                     state.set_model_download_path(value);
                 }
             }
-            InputSlot::CustomDesignator => {
+            InputSlot::BomExcelPath => {
                 if let Ok(mut state) = self.state.lock() {
-                    state.custom_sch_params.designator = value;
+                    state.bom_excel_path = crate::monitor::normalize_path_string(value.trim());
+                }
+            }
+            InputSlot::BomOutputPath => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.bom_output_path = crate::monitor::normalize_path_string(value.trim());
+                }
+            }
+            InputSlot::WavePcbPath => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.wave_pcb_path = crate::monitor::normalize_path_string(value.trim());
+                }
+            }
+            InputSlot::WaveOutputPath => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.wave_output_path = crate::monitor::normalize_path_string(value.trim());
                 }
             }
             // The Altium editor boxes are working copies, not settings: typing
@@ -1237,7 +1186,7 @@ impl SeexUi {
     /// The repaint work the egui `update` did on a timer: follow the system
     /// theme, collect file-dialog answers, flush config writes, expire notices.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.poll_file_dialog() {
+        if self.poll_file_dialog(cx) {
             cx.notify();
         }
         self.process_config_save();
@@ -1398,7 +1347,9 @@ impl SeexUi {
                 FileDialogKind::PickFolder
                 | FileDialogKind::PickCadenceFolder(_)
                 | FileDialogKind::PickCadenceRoot
-                | FileDialogKind::PickModelFolder => dialog.pick_folder(),
+                | FileDialogKind::PickModelFolder
+                | FileDialogKind::PickBomOutputFolder
+                | FileDialogKind::PickWaveOutputFolder => dialog.pick_folder(),
                 FileDialogKind::PickOlb => {
                     if let Some(name) = name {
                         dialog = dialog.set_file_name(name);
@@ -1417,6 +1368,22 @@ impl SeexUi {
                     .add_filter("Altium footprint library", &["PcbLib"])
                     .add_filter("KiCad footprint", &["kicad_mod"])
                     .pick_file(),
+                FileDialogKind::PickBomExcel => {
+                    if let Some(name) = name {
+                        dialog = dialog.set_file_name(name);
+                    }
+                    dialog
+                        .add_filter("BOM Excel workbook", &["xlsx", "xls", "xlsm"])
+                        .pick_file()
+                }
+                FileDialogKind::PickPcbFile => {
+                    if let Some(name) = name {
+                        dialog = dialog.set_file_name(name);
+                    }
+                    dialog
+                        .add_filter("Altium PCB document", &["PcbDoc", "pcbdoc"])
+                        .pick_file()
+                }
             };
             let _ = sender.send(FileDialogResult { kind, path });
         });
@@ -1431,6 +1398,10 @@ impl SeexUi {
             FileDialogKind::PickOlb => Some(InputSlot::CadenceOlb),
             FileDialogKind::PickCadenceRoot => Some(InputSlot::CadenceRoot),
             FileDialogKind::PickModelFolder => Some(InputSlot::ModelPath),
+            FileDialogKind::PickBomExcel => Some(InputSlot::BomExcelPath),
+            FileDialogKind::PickBomOutputFolder => Some(InputSlot::BomOutputPath),
+            FileDialogKind::PickPcbFile => Some(InputSlot::WavePcbPath),
+            FileDialogKind::PickWaveOutputFolder => Some(InputSlot::WaveOutputPath),
             FileDialogKind::PickSchLibFile | FileDialogKind::PickFootprintLibFile => None,
         }
     }
@@ -1447,6 +1418,10 @@ impl SeexUi {
             FileDialogKind::PickOlb => PathField::Symbols.value(&state),
             FileDialogKind::PickCadenceRoot => state.export_cadence_root.clone(),
             FileDialogKind::PickModelFolder => state.model_download_path.clone(),
+            FileDialogKind::PickBomExcel => state.bom_excel_path.clone(),
+            FileDialogKind::PickBomOutputFolder => state.bom_output_path.clone(),
+            FileDialogKind::PickPcbFile => state.wave_pcb_path.clone(),
+            FileDialogKind::PickWaveOutputFolder => state.wave_output_path.clone(),
             // The library dialogs open where the picked libraries sit. Give
             // start_at the file path itself: it takes the parent folder and
             // fills the name in.
@@ -1466,7 +1441,7 @@ impl SeexUi {
     /// Returns whether one was applied, so the caller can repaint: the text
     /// boxes are built once and keep their own text, so without a repaint the
     /// folder that was just picked would not appear until the next launch.
-    fn poll_file_dialog(&mut self) -> bool {
+    fn poll_file_dialog(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(start_time) = self.file_dialog_start_time {
             if start_time.elapsed() > Duration::from_secs(30) {
                 self.file_dialog_running = false;
@@ -1484,6 +1459,9 @@ impl SeexUi {
                 let mut refreshed = Vec::new();
                 let mut bind_error = None;
                 let mut open_library: Option<(bool, String)> = None;
+                let mut reload_bom = false;
+                let picked_pcb =
+                    matches!(result.kind, FileDialogKind::PickPcbFile).then(|| path.clone());
                 if let Ok(mut state) = self.state.lock() {
                     match result.kind {
                         FileDialogKind::SaveCsv => {
@@ -1531,12 +1509,48 @@ impl SeexUi {
                         FileDialogKind::PickFootprintLibFile => {
                             open_library = Some((false, path.clone()));
                         }
+                        FileDialogKind::PickBomExcel => {
+                            state.bom_excel_path = path.clone();
+                            if let Some(parent) = std::path::Path::new(&path).parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                state.bom_output_path = crate::monitor::normalize_path_string(
+                                    &parent.to_string_lossy(),
+                                );
+                                refreshed.push(InputSlot::BomOutputPath);
+                            }
+                            refreshed.push(InputSlot::BomExcelPath);
+                            reload_bom = true;
+                        }
+                        FileDialogKind::PickBomOutputFolder => {
+                            state.bom_output_path = path.clone();
+                            refreshed.push(InputSlot::BomOutputPath);
+                        }
+                        FileDialogKind::PickPcbFile => {
+                            state.wave_pcb_path = path.clone();
+                            if let Some(parent) = std::path::Path::new(&path).parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                state.wave_output_path = crate::monitor::normalize_path_string(
+                                    &parent.to_string_lossy(),
+                                );
+                                refreshed.push(InputSlot::WaveOutputPath);
+                            }
+                            refreshed.push(InputSlot::WavePcbPath);
+                        }
+                        FileDialogKind::PickWaveOutputFolder => {
+                            state.wave_output_path = path.clone();
+                            refreshed.push(InputSlot::WaveOutputPath);
+                        }
                     }
                 }
                 // Drop the cached box so the next frame seeds it from the value
                 // that was just set, instead of showing the previous folder.
                 for slot in refreshed {
                     self.inputs.remove(&slot);
+                }
+                if let Some(picked_pcb) = picked_pcb {
+                    self.wave_pcb_loaded_path = picked_pcb;
                 }
                 if let Some(error) = bind_error {
                     self.cadence_bind_error = error;
@@ -1547,6 +1561,9 @@ impl SeexUi {
                     } else {
                         self.pick_footprint_file(std::path::Path::new(&library_path));
                     }
+                }
+                if reload_bom {
+                    self.reload_bom_rows(cx);
                 }
                 applied = true;
                 self.mark_config_dirty();
@@ -1632,7 +1649,6 @@ impl SeexUi {
             snapshot_config(
                 &state,
                 locale::lang(),
-                self.show_donate,
                 self.theme_preset.clone(),
                 self.schematic_stroke_color,
                 self.schematic_fill_color,
@@ -1664,6 +1680,11 @@ impl SeexUi {
             (InputSlot::Parallel, "Parallel jobs", "并行任务数"),
             (InputSlot::FontSearch, "Search fonts", "搜索字体"),
             (
+                InputSlot::LibrarySearch,
+                "Search names (fuzzy)",
+                "按名称搜索（支持模糊）",
+            ),
+            (
                 InputSlot::AllegroProduct,
                 "Found when binding",
                 "绑定时自动识别",
@@ -1693,7 +1714,6 @@ impl SeexUi {
                 "e.g. D:\\Libs\\3D_Models",
                 "例如 D:\\Libs\\3D_Models",
             ),
-            (InputSlot::CustomDesignator, "e.g. R?", "例如 R?"),
             (InputSlot::AltiumDesignator, "e.g. R?", "例如 R?"),
             (InputSlot::AltiumComment, "Comment", "注释"),
             (InputSlot::AltiumDescription, "Description", "描述"),
@@ -1701,6 +1721,26 @@ impl SeexUi {
                 InputSlot::ModelPath,
                 "Model download folder",
                 "模型下载目录",
+            ),
+            (
+                InputSlot::BomExcelPath,
+                "BOM Excel workbook (.xlsx)",
+                "BOM Excel 表格（.xlsx）",
+            ),
+            (
+                InputSlot::BomOutputPath,
+                "BOM export directory",
+                "BOM 导出目录",
+            ),
+            (
+                InputSlot::WavePcbPath,
+                "Altium PCB document (.PcbDoc)",
+                "Altium PCB 文件（.PcbDoc）",
+            ),
+            (
+                InputSlot::WaveOutputPath,
+                "Soldering-map export directory",
+                "焊接图导出目录",
             ),
         ] {
             if let Some(entity) = self.inputs.get(&slot).cloned() {
@@ -1892,7 +1932,13 @@ impl SeexUi {
                     .min_w(px(0.0))
                     .overflow_x_scroll()
                     .child(self.nav_item(Page::Monitor, locale::t("Collect", "收集"), cx))
-                    .child(self.nav_item(Page::Export, locale::t("Export", "导出"), cx))
+                    .child(self.nav_item(
+                        Page::Export,
+                        locale::t("Standard export", "普通导出"),
+                        cx,
+                    ))
+                    .child(self.nav_item(Page::BomExport, locale::t("BOM", "BOM 导出"), cx))
+                    .child(self.nav_item(Page::WaveBom, locale::t("PCB map", "焊接图"), cx))
                     .child(self.nav_item(Page::Libraries, locale::t("Libraries", "库查看"), cx))
                     .child(self.nav_item(Page::Models, locale::t("3D models", "模型下载"), cx))
                     .child(self.nav_item(Page::Settings, locale::t("Settings", "设置"), cx)),
@@ -1916,28 +1962,12 @@ impl SeexUi {
                 HintArea::StatusBar,
                 cx,
             ))
-            .child(components::hint(
-                components::button(
-                    "top-github",
-                    locale::t("★ Star on GitHub", "★ GitHub 点个 Star"),
-                    true,
-                    cx.listener(|_this, _event: &ClickEvent, _window, cx| {
-                        cx.open_url(crate::ui::pages::more::REPO_URL);
-                    }),
-                ),
-                locale::t(
-                    "Open github.com/kurveno/seex and leave a star",
-                    "打开 github.com/kurveno/seex 并点个 Star",
-                ),
-                HintArea::StatusBar,
-                cx,
-            ))
     }
 
     fn nav_item(&mut self, page: Page, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
         components::top_bar_button(
             format!("nav-{page:?}"),
-            116.0,
+            104.0,
             label,
             self.page == page,
             cx.listener(move |this, _event: &ClickEvent, _window, cx| {
@@ -1952,6 +1982,8 @@ impl SeexUi {
         let page = match self.page {
             Page::Monitor => self.monitor_page(window, cx),
             Page::Export => self.export_page(window, cx),
+            Page::BomExport => self.bom_export_page(window, cx),
+            Page::WaveBom => self.wave_bom_page(window, cx),
             Page::Libraries => self.libraries_page(window, cx),
             Page::Models => self.models_page(window, cx),
             Page::Settings => self.settings_page(window, cx),
@@ -2233,244 +2265,12 @@ impl Render for SeexUi {
                     .child(self.status_bar(window, cx)),
             );
 
-        let mut root = div()
+        let root = div()
             .size_full()
             .bg(transparent_black())
             .relative()
             .child(frame);
-        if self.show_param_editor {
-            root = root.child(self.param_editor_overlay(window, cx));
-        }
         root
-    }
-}
-
-impl SeexUi {
-    /// The custom-parameter editor: a window floating over the page. It carries
-    /// the designator box, one row of boxes per parameter, and the buttons that
-    /// add, remove and close it. Everything written here is saved with the other
-    /// settings and read by the export while the switch is on.
-    fn param_editor_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self
-            .state
-            .lock()
-            .map(|state| state.custom_sch_params.parameters.clone())
-            .unwrap_or_default();
-        let designator_input = self.input(InputSlot::CustomDesignator, window, cx);
-        let active = self
-            .state
-            .lock()
-            .map(|state| state.custom_sch_params.is_active())
-            .unwrap_or(false);
-
-        let mut row_list = div().flex().flex_col().gap(px(8.0)).w_full();
-        for index in 0..rows.len() {
-            let (name_input, value_input) = self.param_row_inputs(index, window, cx);
-            row_list = row_list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .w_full()
-                    .child(
-                        div()
-                            .w(px(26.0))
-                            .text_size(px(14.0))
-                            .text_color(theme::muted())
-                            .child((index + 1).to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(components::form_input_compact(&name_input)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(components::form_input_compact(&value_input)),
-                    )
-                    .child(components::small_button(
-                        format!("remove-param-row-{index}"),
-                        locale::t("Remove", "删除"),
-                        cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                            this.remove_param_row(index, cx);
-                        }),
-                    )),
-            );
-        }
-        if rows.is_empty() {
-            row_list = row_list.child(components::empty_state(locale::t(
-                "No rows yet — every parameter the export fetches is used as it is.",
-                "还没有参数行 —— 导出将原样使用从网络获取的参数。",
-            )));
-        }
-
-        let card = div()
-            .id("param-editor-card")
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w(px(780.0))
-            .max_h(px((window.viewport_size().height.as_f32() - 120.0).max(360.0)))
-            .px(px(20.0))
-            .py(px(16.0))
-            .bg(theme::surface())
-            .border(px(theme::BORDER))
-            .border_color(theme::border())
-            .rounded(px(theme::RADIUS_LG))
-            .shadow(theme::hard_shadow(4.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .child(components::panel_title(locale::t(
-                        "Custom schematic parameters",
-                        "自定义原理图库参数",
-                    )))
-                    .child(components::small_button(
-                        "param-editor-close",
-                        locale::t("Close", "关闭"),
-                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                            this.close_param_editor(cx);
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .text_color(theme::muted())
-                    .child(locale::t(
-                        "While the switch is on and rows are set, the export writes these parameters only — the fetched ones are not imported. The designator replaces the fetched one. With no rows set, the export uses the fetched parameters as before.",
-                        "开关打开且设置了参数行时，导出只写入这些参数，不再导入网络参数；Designator 会替换获取到的位号。没有设置参数行时，导出仍使用网络获取的参数。",
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(components::fixed_label(locale::t("Designator:", "Designator:")))
-                    .child(
-                        div()
-                            .w(px(260.0))
-                            .child(components::form_input(&designator_input)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(14.0))
-                            .text_color(theme::muted())
-                            .child(locale::t(
-                                "Reference designator written into the symbols, e.g. R?",
-                                "写入符号的位号，例如 R?",
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(14.0))
-                            .text_color(theme::muted())
-                            .child(locale::t("Parameter name", "参数名")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(14.0))
-                            .text_color(theme::muted())
-                            .child(locale::t("Parameter value", "参数值")),
-                    )
-                    .child(div().w(px(76.0))),
-            )
-            .child(
-                div()
-                    .id("param-rows-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .pr(px(16.0))
-                    .child(row_list),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .child(components::button(
-                        "param-row-add",
-                        locale::t("+ Add row", "+ 添加一行"),
-                        true,
-                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                            this.add_param_row(cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .text_color(if active {
-                                        theme::success()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .child(if active {
-                                        locale::t(
-                                            "Active: the export writes these custom parameters only.",
-                                            "已启用：导出只使用这些自定义参数。",
-                                        )
-                                    } else {
-                                        locale::t(
-                                            "Nothing set — the export uses the fetched parameters.",
-                                            "没有设置 —— 导出使用网络获取的参数。",
-                                        )
-                                    }),
-                            )
-                            .child(components::primary_button(
-                                "param-editor-done",
-                                locale::t("Done", "完成"),
-                                true,
-                                cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                                    this.close_param_editor(cx);
-                                }),
-                            )),
-                    ),
-            );
-
-        div()
-            .id("param-editor-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(Rgba {
-                a: 0.45,
-                ..theme::ink()
-            })
-            .child(card)
-            .into_any_element()
     }
 }
 
@@ -2508,6 +2308,15 @@ pub fn apply_config_to_state(config: &AppConfig, state: &mut MonitorState) {
     state.export_cadence_new_library = config.export.cadence_new_library;
     state.set_export_remove_model_logo(config.export.remove_model_logo);
     state.custom_sch_params = config.export.custom_sch_params.clone();
+    state.bom_target = if config.export.bom_target.eq_ignore_ascii_case("kicad") {
+        "kicad".to_string()
+    } else {
+        "altium".to_string()
+    };
+    state.bom_excel_path = crate::monitor::normalize_path_string(&config.export.bom_excel_path);
+    state.bom_output_path = crate::monitor::normalize_path_string(&config.export.bom_output_path);
+    state.wave_pcb_path = crate::monitor::normalize_path_string(&config.export.wave_pcb_path);
+    state.wave_output_path = crate::monitor::normalize_path_string(&config.export.wave_output_path);
     state.set_matched_save_path(config.monitor.matched_save_path.clone());
     state.set_bom_language(config.monitor.bom_language.clone());
     // A config written before the Models page existed has no download folder:
@@ -2520,7 +2329,6 @@ pub fn apply_config_to_state(config: &AppConfig, state: &mut MonitorState) {
 pub fn snapshot_config(
     state: &MonitorState,
     language: Lang,
-    show_donate: bool,
     theme: String,
     schematic_stroke_color: [u8; 3],
     schematic_fill_color: Option<[u8; 3]>,
@@ -2556,6 +2364,11 @@ pub fn snapshot_config(
             cadence_new_library: state.export_cadence_new_library,
             remove_model_logo: state.export_remove_model_logo,
             custom_sch_params: state.custom_sch_params.clone(),
+            bom_target: state.bom_target.clone(),
+            bom_excel_path: state.bom_excel_path.clone(),
+            bom_output_path: state.bom_output_path.clone(),
+            wave_pcb_path: state.wave_pcb_path.clone(),
+            wave_output_path: state.wave_output_path.clone(),
         },
         monitor: MonitorConfig {
             matched_save_path: state.matched_save_path.clone(),
@@ -2566,7 +2379,6 @@ pub fn snapshot_config(
             Lang::En => "english".to_string(),
             Lang::Zh => "chinese".to_string(),
         },
-        show_donate,
         theme,
         latin_font,
         han_font,
@@ -2824,15 +2636,6 @@ mod tests {
         assert_eq!(directory, None);
     }
 }
-/// Decodes the embedded donation code, keeping the aspect ratio the More page
-/// needs to size it.
-fn load_donation(bytes: Vec<u8>, format: ImageFormat) -> (Arc<Image>, f32) {
-    let aspect = image::load_from_memory(&bytes)
-        .map(|image| image.width() as f32 / image.height().max(1) as f32)
-        .unwrap_or(1.0);
-    (Arc::new(Image::from_bytes(format, bytes)), aspect)
-}
-
 pub fn first_line(content: &str, max_chars: usize) -> String {
     let mut line = content.lines().next().unwrap_or_default().to_string();
     if line.chars().count() > max_chars {

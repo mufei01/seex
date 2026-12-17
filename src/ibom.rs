@@ -1,0 +1,1450 @@
+//! Standalone Altium PCB → Interactive HTML BOM ("焊接图").
+//!
+//! This is a native migration of the exporter side of
+//! `InteractiveHtmlBomForAD`: instead of opening Altium Designer and running its
+//! script, seex reads the `.PcbDoc` compound file directly, extracts placed
+//! components, pads, board outline and silkscreen, then writes the self-contained
+//! InteractiveHtmlBom viewer with its data embedded.
+//!
+//! The viewer assets in `assets/ibom/` are copied from the web folder of
+//! <https://github.com/lianlian33/InteractiveHtmlBomForAD> (itself based on
+//! InteractiveHtmlBom). The binary record layouts follow KiCad's public Altium
+//! importer documentation.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use cfb::CompoundFile;
+use serde_json::{Value, json};
+
+use crate::util::sanitize_filename;
+
+const MM_PER_UNIT: f64 = 2.54e-6;
+const NONE: u16 = 0xFFFF;
+
+const LAYER_TOP: u8 = 1;
+const LAYER_BOTTOM: u8 = 32;
+const LAYER_TOP_OVERLAY: u8 = 33;
+const LAYER_BOTTOM_OVERLAY: u8 = 34;
+const LAYER_KEEP_OUT: u8 = 56;
+const LAYER_MULTI: u8 = 74;
+
+const I18N_HTML: &str = include_str!("../assets/ibom/ibom.html");
+const I18N_CSS: &str = include_str!("../assets/ibom/ibom.css");
+const I18N_SPLIT_JS: &str = include_str!("../assets/ibom/split.js");
+const I18N_LZ_JS: &str = include_str!("../assets/ibom/lz-string.js");
+const I18N_PEP_JS: &str = include_str!("../assets/ibom/pep.js");
+const I18N_UTIL_JS: &str = include_str!("../assets/ibom/util.js");
+const I18N_RENDER_JS: &str = include_str!("../assets/ibom/render.js");
+const I18N_IBOM_JS: &str = include_str!("../assets/ibom/ibom.js");
+/// The upstream viewer draws silkscreen text from NewStroke glyph data, which
+/// the standalone exporter does not carry. Draw the reference designator with
+/// the browser font on top of each footprint instead, so the soldering map is
+/// still easy to locate on screen.
+const I18N_REFERENCE_JS: &str = r#"
+window.clearSavedCheckboxStates = function () {
+  if (!window.confirm("确定要清除所有勾选吗？")) return;
+  if (typeof storage !== "undefined" && storage) {
+    var keys = [];
+    for (var i = 0; i < storage.length; i++) {
+      var key = storage.key(i);
+      if (key && key.indexOf(storagePrefix + "checkbox_") === 0) keys.push(key);
+    }
+    for (var j = 0; j < keys.length; j++) storage.removeItem(keys[j]);
+  }
+  if (typeof settings !== "undefined") settings.checkboxStoredRefs = {};
+  if (typeof invalidateDarkenedFootprints === "function") invalidateDarkenedFootprints();
+  if (typeof prepCheckboxes === "function") prepCheckboxes();
+  if (typeof populateBomTable === "function") populateBomTable();
+  if (typeof schedulePcbRedraw === "function") schedulePcbRedraw();
+};
+(function () {
+  if (typeof drawBackground !== "function") return;
+  var originalDrawBackground = drawBackground;
+  drawBackground = function (canvasdict, clear) {
+    if (clear === undefined) clear = true;
+    originalDrawBackground(canvasdict, clear);
+    if (!settings.renderReferences) return;
+    var ctx = canvasdict.silk.getContext("2d");
+    ctx.save();
+    ctx.fillStyle = getComputedStyle(topmostdiv).getPropertyValue("--silkscreen-text-color");
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "bold 0.95px sans-serif";
+    for (var i = 0; i < pcbdata.footprints.length; i++) {
+      var footprint = pcbdata.footprints[i];
+      if (footprint.layer != canvasdict.layer || !footprint.ref) continue;
+      ctx.fillText(footprint.ref, footprint.center[0], footprint.center[1]);
+    }
+    ctx.restore();
+  };
+})();
+"#;
+
+#[derive(Debug, Clone, Default)]
+struct PcbComponent {
+    refdes: String,
+    pattern: String,
+    comment: String,
+    x_mm: f64,
+    y_mm: f64,
+    rotation: f64,
+    bottom: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PcbPad {
+    name: String,
+    layer: u8,
+    component: u16,
+    x_mm: f64,
+    y_mm: f64,
+    top_x: f64,
+    top_y: f64,
+    bottom_x: f64,
+    bottom_y: f64,
+    hole: f64,
+    top_shape: u8,
+    bottom_shape: u8,
+    rotation: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PcbTrack {
+    layer: u8,
+    net: u16,
+    component: u16,
+    polygon: u16,
+    start: [f64; 2],
+    end: [f64; 2],
+    width: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PcbFill {
+    layer: u8,
+    net: u16,
+    x1_mm: f64,
+    y1_mm: f64,
+    x2_mm: f64,
+    y2_mm: f64,
+    rotation: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PcbArc {
+    layer: u8,
+    polygon: u16,
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+    width: f64,
+}
+
+#[derive(Debug, Clone)]
+struct OutlineVertex {
+    x_mm: f64,
+    y_mm: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedBoard {
+    components: Vec<PcbComponent>,
+    pads: Vec<PcbPad>,
+    tracks: Vec<PcbTrack>,
+    arcs: Vec<PcbArc>,
+    fills: Vec<PcbFill>,
+    /// Board-shape vertices from `Board6` (VX0/VY0 ...), already in mm.
+    outline: Vec<OutlineVertex>,
+}
+
+/// A generated interactive soldering drawing.
+#[derive(Debug, Clone)]
+pub struct IbomResult {
+    pub html_path: PathBuf,
+    pub components: usize,
+    pub bom_groups: usize,
+    pub skipped: usize,
+    pub edges: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct IbomRunState {
+    pub running: bool,
+    pub message: String,
+    pub result: Option<String>,
+    pub html_path: Option<String>,
+    pub success: bool,
+}
+
+/// Runs the board parser and HTML writer on a worker thread so the GPUI window
+/// stays responsive for large PcbDoc files.
+pub fn spawn_ibom_generation(
+    state: Arc<Mutex<IbomRunState>>,
+    pcb_path: PathBuf,
+    output_dir: PathBuf,
+) {
+    if let Ok(mut run) = state.lock() {
+        if run.running {
+            return;
+        }
+        *run = IbomRunState {
+            running: true,
+            message: "正在解析 PCB 并生成焊接图…".to_string(),
+            ..IbomRunState::default()
+        };
+    }
+    std::thread::spawn(move || {
+        let result = generate_interactive_bom(&pcb_path, &output_dir);
+        if let Ok(mut run) = state.lock() {
+            run.running = false;
+            match result {
+                Ok(result) => {
+                    run.success = true;
+                    run.message = "焊接图已生成".to_string();
+                    run.html_path = Some(result.html_path.display().to_string());
+                    run.result = Some(format!(
+                        "Status: Success\nHTML: {}\n器件: {}\nBOM 分组: {}\n未列入 BOM: {}\n板框图元: {}",
+                        result.html_path.display(),
+                        result.components,
+                        result.bom_groups,
+                        result.skipped,
+                        result.edges
+                    ));
+                }
+                Err(error) => {
+                    run.success = false;
+                    run.message = "生成失败".to_string();
+                    run.result = Some(format!("Status: Failed\n{error}"));
+                }
+            }
+        }
+    });
+}
+
+/// Every run creates its own folder under the selected export directory, so a
+/// new soldering map never overwrites an earlier one. The HTML goes inside it.
+fn create_wave_batch_dir(output_dir: &Path, title: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(output_dir)
+        .map_err(|error| format!("无法创建导出路径「{}」：{error}", output_dir.display()))?;
+    let base = format!(
+        "{}_焊接图_{}",
+        sanitize_filename(title),
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+    for suffix in 1..=9999u32 {
+        let name = if suffix == 1 {
+            base.clone()
+        } else {
+            format!("{base}_{suffix}")
+        };
+        let candidate = output_dir.join(name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "无法创建导出文件夹「{}」：{error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("无法创建本次导出文件夹：同一秒内已有过多同名目录".to_string())
+}
+
+pub fn generate_interactive_bom(pcb_path: &Path, output_dir: &Path) -> Result<IbomResult, String> {
+    if !pcb_path.is_file() {
+        return Err(format!("PCB 文件不存在：{}", pcb_path.display()));
+    }
+    let bytes = fs::read(pcb_path)
+        .map_err(|error| format!("无法读取 PCB 文件「{}」：{error}", pcb_path.display()))?;
+    let board = parse_pcbdoc_bytes(&bytes)
+        .map_err(|error| format!("无法解析 PCB 文件「{}」：{error}", pcb_path.display()))?;
+    if board.components.is_empty() {
+        return Err("PCB 文件中没有识别到器件，无法生成焊接图".to_string());
+    }
+    let title = pcb_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.trim().is_empty())
+        .unwrap_or("PCB")
+        .to_string();
+    let (pcbdata, groups, skipped) = build_pcbdata(&board, &title);
+    let html = render_html(&pcbdata)?;
+    let batch_dir = create_wave_batch_dir(output_dir, &title)?;
+    let html_path = batch_dir.join(format!("{}_焊接图.html", sanitize_filename(&title)));
+    fs::write(&html_path, html)
+        .map_err(|error| format!("无法写入「{}」：{error}", html_path.display()))?;
+    let edges = pcbdata
+        .get("edges")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Ok(IbomResult {
+        html_path,
+        components: board.components.len(),
+        bom_groups: groups,
+        skipped,
+        edges,
+    })
+}
+
+pub fn render_html(pcbdata: &Value) -> Result<String, String> {
+    let pcbdata_json = serde_json::to_string(pcbdata)
+        .map_err(|error| format!("无法序列化焊接图数据：{error}"))?
+        .replace('<', "\\u003c");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let config = json!({
+        "redraw_on_drag": true,
+        "bom_view": "left-right",
+        "layer_view": "FB",
+        "show_silkscreen": true,
+        "checkboxes": "Sourced,Placed",
+        "dark_mode": false,
+        "highlight_pin1": false,
+        "show_pads": true,
+        "show_fabrication": false,
+        "extra_fields": [],
+        "board_rotation": 0,
+        "settings_version": stamp.to_string()
+    });
+    let config_js = format!("var config = {config};");
+    let pcb_js = format!("var pcbdata = {pcbdata_json};");
+    let html = I18N_HTML
+        .replacen("///CSS///", I18N_CSS, 1)
+        .replacen("///SPLITJS///", I18N_SPLIT_JS, 1)
+        .replacen("///LZ-STRING///", I18N_LZ_JS, 1)
+        .replacen("///POINTER_EVENTS_POLYFILL///", I18N_PEP_JS, 1)
+        .replacen("///CONFIG///", &config_js, 1)
+        .replacen("///PCBDATA///", &pcb_js, 1)
+        .replacen("///UTILJS///", I18N_UTIL_JS, 1)
+        .replacen("///RENDERJS///", I18N_RENDER_JS, 1)
+        .replacen("///IBOMJS///", I18N_IBOM_JS, 1)
+        .replacen("///USERCSS///", "", 1)
+        .replacen("///USERJS///", I18N_REFERENCE_JS, 1)
+        .replacen("///USERHEADER///", "", 1)
+        .replacen("///USERFOOTER///", "", 1)
+        .replacen(
+            "<title>Interactive BOM for KiCAD</title>",
+            "<title>Interactive BOM for Altium</title>",
+            1,
+        );
+    Ok(html)
+}
+
+pub fn default_output_dir(pcb_path: &Path) -> PathBuf {
+    pcb_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+// ── CFB streams and property records ─────────────────────────────────────────
+
+fn read_stream<R: Read + Seek>(compound: &mut CompoundFile<R>, path: &str) -> Option<Vec<u8>> {
+    if !compound.is_stream(path) {
+        return None;
+    }
+    let mut stream = compound.open_stream(path).ok()?;
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn read_section_data<R: Read + Seek>(
+    compound: &mut CompoundFile<R>,
+    stem: &str,
+) -> Option<Vec<u8>> {
+    read_stream(compound, &format!("/{stem}6/Data"))
+        .or_else(|| read_stream(compound, &format!("/{stem}/Data")))
+}
+
+fn decode_altium(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            let (text, _, _) = encoding_rs::WINDOWS_1252.decode(raw);
+            // Older Chinese Windows boards store ANSI/GBK bytes. Decoding
+            // those as Windows-1252 produces mojibake such as "Ë«Ïò"; repair
+            // it back to the original GBK text ("双向").
+            crate::util::repair_misdecoded_gbk_text(&text)
+        }
+    }
+}
+
+fn parse_properties(raw: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for token in raw.split(|byte| *byte == b'|') {
+        let Some(eq) = token.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        let key = decode_altium(&token[..eq]).trim().to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        let value = if key.starts_with("%UTF8%") {
+            String::from_utf8_lossy(&token[eq + 1..]).into_owned()
+        } else {
+            decode_altium(&token[eq + 1..])
+        };
+        map.insert(key, value);
+    }
+    map
+}
+
+fn property_records(mut buf: &[u8]) -> Vec<HashMap<String, String>> {
+    let mut records = Vec::new();
+    while buf.len() >= 4 {
+        let raw_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let len = (raw_len & 0x00FF_FFFF) as usize;
+        buf = &buf[4..];
+        if len == 0 {
+            continue;
+        }
+        if len > buf.len() {
+            break;
+        }
+        let mut end = len;
+        while end > 0 && buf[end - 1] == 0 {
+            end -= 1;
+        }
+        records.push(parse_properties(&buf[..end]));
+        buf = &buf[len..];
+    }
+    records
+}
+
+fn prop(map: &HashMap<String, String>, key: &str) -> String {
+    let utf8_key = format!("%UTF8%{key}").to_ascii_uppercase();
+    map.get(&utf8_key)
+        .or_else(|| map.get(&key.to_ascii_uppercase()))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn parse_length_mm(text: &str) -> Option<f64> {
+    let trimmed = text.trim().to_ascii_lowercase();
+    if let Some(value) = trimmed.strip_suffix("mil") {
+        return value.trim().parse::<f64>().ok().map(|mil| mil * 0.0254);
+    }
+    if let Some(value) = trimmed.strip_suffix("mm") {
+        return value.trim().parse::<f64>().ok();
+    }
+    if let Some(value) = trimmed.strip_suffix("in") {
+        return value.trim().parse::<f64>().ok().map(|inch| inch * 25.4);
+    }
+    trimmed.parse::<f64>().ok().map(|mil| mil * 0.0254)
+}
+
+fn coordinate(slice: &[u8], offset: usize) -> f64 {
+    let raw = slice
+        .get(offset..offset + 4)
+        .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .unwrap_or(0);
+    raw as f64 * MM_PER_UNIT
+}
+
+fn u16_at(slice: &[u8], offset: usize) -> u16 {
+    slice
+        .get(offset..offset + 2)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        .unwrap_or(0)
+}
+
+fn f64_at(slice: &[u8], offset: usize) -> f64 {
+    slice
+        .get(offset..offset + 8)
+        .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
+        .unwrap_or(0.0)
+}
+
+struct Records<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Records<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn next_marker(&mut self) -> Option<u8> {
+        if self.pos >= self.buf.len() {
+            return None;
+        }
+        let marker = self.buf[self.pos];
+        self.pos += 1;
+        Some(marker)
+    }
+
+    fn next_subrecord(&mut self) -> Option<&'a [u8]> {
+        if self.pos + 4 > self.buf.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]) as usize;
+        self.pos += 4;
+        let start = self.pos;
+        let end = start.saturating_add(len).min(self.buf.len());
+        self.pos = end;
+        Some(&self.buf[start..end])
+    }
+}
+
+fn parse_components(buf: &[u8]) -> Vec<PcbComponent> {
+    property_records(buf)
+        .into_iter()
+        .enumerate()
+        .map(|(index, map)| {
+            let mut refdes = prop(&map, "SOURCEDESIGNATOR");
+            if refdes.is_empty() {
+                refdes = prop(&map, "DESIGNATOR");
+            }
+            if refdes.is_empty() {
+                refdes = format!("UNK{}", index + 1);
+            }
+            let layer = prop(&map, "LAYER");
+            let bottom = layer.to_ascii_uppercase().contains("BOTTOM");
+            PcbComponent {
+                refdes,
+                pattern: prop(&map, "PATTERN"),
+                comment: prop(&map, "COMMENT"),
+                x_mm: parse_length_mm(&prop(&map, "X")).unwrap_or(0.0),
+                y_mm: parse_length_mm(&prop(&map, "Y")).unwrap_or(0.0),
+                rotation: prop(&map, "ROTATION").parse::<f64>().unwrap_or(0.0),
+                bottom,
+            }
+        })
+        .collect()
+}
+
+fn parse_pads(buf: &[u8]) -> Vec<PcbPad> {
+    let mut records = Records::new(buf);
+    let mut pads = Vec::new();
+    while let Some(marker) = records.next_marker() {
+        if marker != 2 {
+            break;
+        }
+        let Some(name_record) = records.next_subrecord() else {
+            break;
+        };
+        let name = name_record
+            .split_first()
+            .map(|(len, rest)| decode_altium(&rest[..(*len as usize).min(rest.len())]))
+            .unwrap_or_default();
+        for _ in 0..3 {
+            if records.next_subrecord().is_none() {
+                break;
+            }
+        }
+        let Some(geometry) = records.next_subrecord() else {
+            break;
+        };
+        let Some(_shape_record) = records.next_subrecord() else {
+            break;
+        };
+        if geometry.len() < 61 {
+            continue;
+        }
+        let layer = geometry[0];
+        pads.push(PcbPad {
+            name,
+            layer,
+            component: u16_at(geometry, 7),
+            x_mm: coordinate(geometry, 13),
+            y_mm: coordinate(geometry, 17),
+            top_x: coordinate(geometry, 21),
+            top_y: coordinate(geometry, 25),
+            bottom_x: coordinate(geometry, 37),
+            bottom_y: coordinate(geometry, 41),
+            hole: coordinate(geometry, 45),
+            top_shape: geometry.get(49).copied().unwrap_or(1),
+            bottom_shape: geometry.get(51).copied().unwrap_or(1),
+            rotation: f64_at(geometry, 52),
+        });
+    }
+    pads
+}
+
+fn parse_tracks(buf: &[u8]) -> Vec<PcbTrack> {
+    let mut records = Records::new(buf);
+    let mut tracks = Vec::new();
+    while let Some(marker) = records.next_marker() {
+        if marker != 4 {
+            break;
+        }
+        let Some(payload) = records.next_subrecord() else {
+            break;
+        };
+        if payload.len() < 33 {
+            continue;
+        }
+        tracks.push(PcbTrack {
+            layer: payload[0],
+            net: u16_at(payload, 3),
+            component: u16_at(payload, 7),
+            polygon: u16_at(payload, 5),
+            start: [coordinate(payload, 13), coordinate(payload, 17)],
+            end: [coordinate(payload, 21), coordinate(payload, 25)],
+            width: coordinate(payload, 29),
+        });
+    }
+    tracks
+}
+
+fn parse_arcs(buf: &[u8]) -> Vec<PcbArc> {
+    let mut records = Records::new(buf);
+    let mut arcs = Vec::new();
+    while let Some(marker) = records.next_marker() {
+        if marker != 1 {
+            break;
+        }
+        let Some(payload) = records.next_subrecord() else {
+            break;
+        };
+        if payload.len() < 45 {
+            continue;
+        }
+        arcs.push(PcbArc {
+            layer: payload[0],
+            polygon: u16_at(payload, 5),
+            center: [coordinate(payload, 13), coordinate(payload, 17)],
+            radius: coordinate(payload, 21),
+            start_angle: f64_at(payload, 25),
+            end_angle: f64_at(payload, 33),
+            width: coordinate(payload, 41),
+        });
+    }
+    arcs
+}
+
+fn parse_fills(buf: &[u8]) -> Vec<PcbFill> {
+    let mut records = Records::new(buf);
+    let mut fills = Vec::new();
+    while let Some(marker) = records.next_marker() {
+        if marker != 6 {
+            break;
+        }
+        let Some(payload) = records.next_subrecord() else {
+            break;
+        };
+        if payload.len() < 37 {
+            continue;
+        }
+        fills.push(PcbFill {
+            layer: payload[0],
+            net: u16_at(payload, 3),
+            x1_mm: coordinate(payload, 13),
+            y1_mm: coordinate(payload, 17),
+            x2_mm: coordinate(payload, 21),
+            y2_mm: coordinate(payload, 25),
+            rotation: f64_at(payload, 29),
+        });
+    }
+    fills
+}
+
+/// Vias are exposed as small multi-layer circular pads in the free-pad
+/// footprint, which makes them visible on both board views without needing a
+/// separate via renderer. Only through vias spanning top to bottom are kept.
+fn parse_vias(buf: &[u8]) -> Vec<PcbPad> {
+    let mut records = Records::new(buf);
+    let mut vias = Vec::new();
+    while let Some(marker) = records.next_marker() {
+        if marker != 3 {
+            break;
+        }
+        let Some(payload) = records.next_subrecord() else {
+            break;
+        };
+        if payload.len() < 31 || payload[29] != LAYER_TOP || payload[30] != LAYER_BOTTOM {
+            continue;
+        }
+        let diameter = coordinate(payload, 21);
+        let hole = coordinate(payload, 25);
+        if diameter <= 0.0 {
+            continue;
+        }
+        vias.push(PcbPad {
+            name: String::new(),
+            layer: LAYER_MULTI,
+            component: NONE,
+            x_mm: coordinate(payload, 13),
+            y_mm: coordinate(payload, 17),
+            top_x: diameter,
+            top_y: diameter,
+            bottom_x: diameter,
+            bottom_y: diameter,
+            hole,
+            top_shape: 1,
+            bottom_shape: 1,
+            rotation: 0.0,
+        });
+    }
+    vias
+}
+
+fn parse_board_outline(board: &[u8]) -> Vec<OutlineVertex> {
+    let Some(map) = property_records(board).into_iter().next() else {
+        return Vec::new();
+    };
+    let mut vertices = Vec::new();
+    let mut index = 0usize;
+    loop {
+        let x_key = format!("VX{index}");
+        let y_key = format!("VY{index}");
+        let (Some(x), Some(y)) = (map.get(&x_key), map.get(&y_key)) else {
+            break;
+        };
+        let (Some(x_mm), Some(y_mm)) = (parse_length_mm(x), parse_length_mm(y)) else {
+            break;
+        };
+        vertices.push(OutlineVertex { x_mm, y_mm });
+        index += 1;
+    }
+    vertices
+}
+
+fn parse_pcbdoc_bytes(bytes: &[u8]) -> Result<ParsedBoard, String> {
+    if bytes.len() < 8 || bytes[..8] != [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        return Err("不是有效的 Altium PcbDoc（缺少 OLE 复合文件签名）".to_string());
+    }
+    let mut compound = CompoundFile::open(std::io::Cursor::new(bytes.to_vec()))
+        .map_err(|error| format!("无法打开 OLE 复合文件：{error}"))?;
+    let board = read_section_data(&mut compound, "Board")
+        .ok_or_else(|| "缺少 Board6 数据，可能不是 Altium PCB 文件".to_string())?;
+    let components = read_section_data(&mut compound, "Components").unwrap_or(board.clone());
+    let mut pads = parse_pads(&read_section_data(&mut compound, "Pads").unwrap_or_default());
+    pads.extend(parse_vias(
+        &read_section_data(&mut compound, "Vias").unwrap_or_default(),
+    ));
+    let tracks = read_section_data(&mut compound, "Tracks").unwrap_or_default();
+    let arcs = read_section_data(&mut compound, "Arcs").unwrap_or_default();
+    let fills = read_section_data(&mut compound, "Fills").unwrap_or_default();
+    Ok(ParsedBoard {
+        components: parse_components(&components),
+        pads,
+        tracks: parse_tracks(&tracks),
+        arcs: parse_arcs(&arcs),
+        fills: parse_fills(&fills),
+        outline: parse_board_outline(&board),
+    })
+}
+
+// ── IBOM data model ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct Footprint {
+    refdes: String,
+    layer: &'static str,
+    bbox: (f64, f64, f64, f64), // min x, min y, max x, max y in screen mm
+    pads: Vec<Value>,
+}
+
+fn screen(x: f64, y: f64) -> [f64; 2] {
+    [round3(x), round3(-y)]
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+fn pad_shape(code: u8, width: f64, height: f64) -> (&'static str, Option<f64>) {
+    match code {
+        1 => {
+            if (width - height).abs() < 0.02 {
+                ("circle", None)
+            } else {
+                ("oval", None)
+            }
+        }
+        2 => ("rect", None),
+        3 => ("chamfrect", Some(width.min(height) * 0.25)),
+        9 => ("roundrect", Some(width.min(height) * 0.25)),
+        _ => ("rect", None),
+    }
+}
+
+fn pad_json(pad: &PcbPad) -> Option<Value> {
+    let (pad_type, layers, width, height, shape_code) = match pad.layer {
+        LAYER_TOP => ("smd", vec!["F"], pad.top_x, pad.top_y, pad.top_shape),
+        LAYER_BOTTOM => (
+            "smd",
+            vec!["B"],
+            pad.bottom_x,
+            pad.bottom_y,
+            pad.bottom_shape,
+        ),
+        LAYER_MULTI => ("th", vec!["F", "B"], pad.top_x, pad.top_y, pad.top_shape),
+        _ => return None,
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let (shape, radius) = pad_shape(shape_code, width, height);
+    let mut object = serde_json::Map::new();
+    object.insert("type".into(), json!(pad_type));
+    object.insert("shape".into(), json!(shape));
+    object.insert("pos".into(), json!(screen(pad.x_mm, pad.y_mm)));
+    object.insert("angle".into(), json!(round3(-pad.rotation)));
+    object.insert("size".into(), json!([round3(width), round3(height)]));
+    object.insert("layers".into(), json!(layers));
+    if let Some(radius) = radius {
+        object.insert("radius".into(), json!(round3(radius)));
+        if shape == "chamfrect" {
+            object.insert("chamfpos".into(), json!([0, 0]));
+            object.insert("chamfratio".into(), json!(0.5));
+        }
+    }
+    if pad_type == "th" {
+        let hole = pad.hole.max(0.0);
+        object.insert("drillsize".into(), json!([round3(hole), round3(hole)]));
+        object.insert("drillshape".into(), json!("circle"));
+    }
+    if pad.name == "1" || pad.name.eq_ignore_ascii_case("A1") {
+        object.insert("pin1".into(), json!(1));
+    }
+    Some(Value::Object(object))
+}
+
+fn pad_bounds(pads: &[&PcbPad]) -> Option<(f64, f64, f64, f64)> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for pad in pads {
+        let (w, h) = match pad.layer {
+            LAYER_TOP | LAYER_MULTI => (pad.top_x, pad.top_y),
+            LAYER_BOTTOM => (pad.bottom_x, pad.bottom_y),
+            _ => continue,
+        };
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let angle = pad.rotation.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let ex = (cos.abs() * w + sin.abs() * h) * 0.5;
+        let ey = (sin.abs() * w + cos.abs() * h) * 0.5;
+        let cx = pad.x_mm;
+        let cy = -pad.y_mm;
+        let item = (cx - ex, cy - ey, cx + ex, cy + ey);
+        bounds = Some(match bounds {
+            Some((minx, miny, maxx, maxy)) => (
+                minx.min(item.0),
+                miny.min(item.1),
+                maxx.max(item.2),
+                maxy.max(item.3),
+            ),
+            None => item,
+        });
+    }
+    bounds
+}
+
+fn drawing_from_track(track: &PcbTrack) -> Value {
+    json!({
+        "type": "segment",
+        "start": screen(track.start[0], track.start[1]),
+        "end": screen(track.end[0], track.end[1]),
+        "width": round3(track.width.max(0.05)),
+        "layer": track.layer
+    })
+}
+
+fn fill_svgpath(fill: &PcbFill) -> String {
+    let cx = (fill.x1_mm + fill.x2_mm) * 0.5;
+    let cy = (fill.y1_mm + fill.y2_mm) * 0.5;
+    let angle = fill.rotation.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let corners = [
+        (fill.x1_mm, fill.y1_mm),
+        (fill.x1_mm, fill.y2_mm),
+        (fill.x2_mm, fill.y2_mm),
+        (fill.x2_mm, fill.y1_mm),
+    ];
+    let points: Vec<String> = corners
+        .iter()
+        .map(|(x, y)| {
+            let dx = x - cx;
+            let dy = y - cy;
+            let rx = cx + dx * cos - dy * sin;
+            let ry = cy + dx * sin + dy * cos;
+            format!("{} {}", round3(rx), round3(-ry))
+        })
+        .collect();
+    format!(
+        "M {} L {} L {} L {} Z",
+        points[0], points[1], points[2], points[3]
+    )
+}
+
+fn drawing_from_arc(arc: &PcbArc) -> Value {
+    json!({
+        "type": "arc",
+        "start": screen(arc.center[0], arc.center[1]),
+        "radius": round3(arc.radius),
+        "startangle": round3(-arc.end_angle),
+        "endangle": round3(-arc.start_angle),
+        "width": round3(arc.width.max(0.05)),
+        "layer": arc.layer
+    })
+}
+
+fn component_prefix(reference: &str) -> &str {
+    let end = reference
+        .find(|ch: char| !ch.is_ascii_alphabetic())
+        .unwrap_or(reference.len());
+    &reference[..end]
+}
+
+fn bom_entry(group: &BomGroup, refs: impl Iterator<Item = (String, usize)>) -> Option<Value> {
+    let refs: Vec<Value> = refs
+        .map(|(reference, index)| json!([reference, index]))
+        .collect();
+    if refs.is_empty() {
+        return None;
+    }
+    let quantity = refs.len();
+    Some(json!([
+        quantity,
+        group.value,
+        group.footprint,
+        refs,
+        [],
+        group.comment,
+        null,
+        ["", ""]
+    ]))
+}
+
+struct BomGroup {
+    key: String,
+    value: String,
+    footprint: String,
+    comment: String,
+    refs: Vec<(String, usize)>,
+}
+
+fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
+    let mut pads_by_component: HashMap<u16, Vec<&PcbPad>> = HashMap::new();
+    let mut free_pads = Vec::new();
+    for pad in &board.pads {
+        if pad.layer != LAYER_TOP && pad.layer != LAYER_BOTTOM && pad.layer != LAYER_MULTI {
+            continue;
+        }
+        if pad.component == NONE {
+            free_pads.push(pad);
+        } else {
+            pads_by_component
+                .entry(pad.component)
+                .or_default()
+                .push(pad);
+        }
+    }
+
+    let mut footprints = Vec::new();
+    let mut skipped = Vec::new();
+    let mut groups: Vec<BomGroup> = Vec::new();
+    for (index, component) in board.components.iter().enumerate() {
+        let component_index = index as u16;
+        let pads = pads_by_component
+            .get(&component_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let pad_values: Vec<Value> = pads.iter().filter_map(|pad| pad_json(pad)).collect();
+        let bounds = pad_bounds(pads).unwrap_or_else(|| {
+            let cx = component.x_mm;
+            let cy = -component.y_mm;
+            (cx - 1.5, cy - 1.5, cx + 1.5, cy + 1.5)
+        });
+        let layer = if component.bottom { "B" } else { "F" };
+        let mut footprint = Footprint {
+            refdes: component.refdes.clone(),
+            layer,
+            bbox: bounds,
+            pads: pad_values,
+        };
+        // One-pad parts are normally test points/fiducials and DNP/`~` parts are
+        // intentionally unpopulated. They stay drawable and highlighted but are
+        // left out of the BOM and the placement statistics.
+        let dnp =
+            footprint.refdes.is_empty() || component.comment == "DNP" || component.comment == "~";
+        let single_pad = footprint.pads.len() <= 1;
+        if dnp || single_pad {
+            skipped.push(index);
+        }
+        let _ = &mut footprint;
+        footprints.push(footprint);
+
+        if !dnp && !single_pad {
+            let value = if component.comment.trim().is_empty() {
+                component.pattern.clone()
+            } else {
+                component.comment.clone()
+            };
+            let prefix = component_prefix(&component.refdes);
+            let key = format!(
+                "k{}{}{}{}",
+                prefix, component.pattern, value, component.comment
+            );
+            if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+                group.refs.push((component.refdes.clone(), index));
+            } else {
+                groups.push(BomGroup {
+                    key,
+                    value,
+                    footprint: component.pattern.clone(),
+                    comment: component.comment.clone(),
+                    refs: vec![(component.refdes.clone(), index)],
+                });
+            }
+        }
+    }
+
+    if !free_pads.is_empty() {
+        let values: Vec<Value> = free_pads.iter().filter_map(|pad| pad_json(pad)).collect();
+        if !values.is_empty() {
+            let bounds = pad_bounds(&free_pads).unwrap_or((0.0, 0.0, 0.0, 0.0));
+            skipped.push(footprints.len());
+            footprints.push(Footprint {
+                refdes: String::new(),
+                layer: "F",
+                bbox: bounds,
+                pads: values,
+            });
+        }
+    }
+
+    let footprints_json: Vec<Value> = footprints
+        .iter()
+        .map(|footprint| {
+            let (minx, miny, maxx, maxy) = footprint.bbox;
+            json!({
+                "bbox": {
+                    "pos": [round3(minx), round3(miny)],
+                    "relpos": [0, 0],
+                    "size": [round3(maxx - minx), round3(maxy - miny)],
+                    "angle": 0
+                },
+                "center": [round3((minx + maxx) * 0.5), round3((miny + maxy) * 0.5)],
+                "ref": footprint.refdes,
+                "layer": footprint.layer,
+                "drawings": [],
+                "pads": footprint.pads
+            })
+        })
+        .collect();
+
+    let both: Vec<Value> = groups
+        .iter()
+        .filter_map(|group| bom_entry(group, group.refs.iter().cloned()))
+        .collect();
+    let front: Vec<Value> = groups
+        .iter()
+        .filter_map(|group| {
+            bom_entry(
+                group,
+                group
+                    .refs
+                    .iter()
+                    .filter(|(_, index)| footprints.get(*index).is_some_and(|fp| fp.layer == "F"))
+                    .cloned(),
+            )
+        })
+        .collect();
+    let back: Vec<Value> = groups
+        .iter()
+        .filter_map(|group| {
+            bom_entry(
+                group,
+                group
+                    .refs
+                    .iter()
+                    .filter(|(_, index)| footprints.get(*index).is_some_and(|fp| fp.layer == "B"))
+                    .cloned(),
+            )
+        })
+        .collect();
+
+    let mut edges = Vec::new();
+    if board.outline.len() >= 2 {
+        let count = board.outline.len();
+        for index in 0..count {
+            let start = &board.outline[index];
+            let end = &board.outline[(index + 1) % count];
+            if (start.x_mm - end.x_mm).abs() < 1e-6 && (start.y_mm - end.y_mm).abs() < 1e-6 {
+                continue;
+            }
+            edges.push(json!({
+                "type": "segment",
+                "start": screen(start.x_mm, start.y_mm),
+                "end": screen(end.x_mm, end.y_mm),
+                "width": 0.2,
+                "layer": LAYER_KEEP_OUT
+            }));
+        }
+    }
+    let outline_layer = choose_outline_layer(board);
+    if edges.is_empty()
+        && let Some(layer) = outline_layer
+    {
+        for track in &board.tracks {
+            if track.layer != layer || track.polygon != NONE {
+                continue;
+            }
+            edges.push(json!({
+                "type": "segment",
+                "start": screen(track.start[0], track.start[1]),
+                "end": screen(track.end[0], track.end[1]),
+                "width": round3(track.width.max(0.05)),
+                "layer": layer
+            }));
+        }
+        for arc in &board.arcs {
+            if arc.layer != layer || arc.polygon != NONE {
+                continue;
+            }
+            edges.push(json!({
+                "type": "arc",
+                "start": screen(arc.center[0], arc.center[1]),
+                "radius": round3(arc.radius),
+                "startangle": round3(-arc.end_angle),
+                "endangle": round3(-arc.start_angle),
+                "width": round3(arc.width.max(0.05)),
+                "layer": layer
+            }));
+        }
+    }
+
+    let mut edges_bbox = board_bbox(&edges);
+    if edges_bbox.is_none() {
+        edges_bbox = footprints_bounds(&footprints, 5.0);
+    }
+    let edges_bbox = edges_bbox.unwrap_or((-10.0, -10.0, 10.0, 10.0));
+    let mut bounds = serde_json::Map::new();
+    bounds.insert("minx".into(), json!(round3(edges_bbox.0)));
+    bounds.insert("miny".into(), json!(round3(edges_bbox.1)));
+    bounds.insert("maxx".into(), json!(round3(edges_bbox.2)));
+    bounds.insert("maxy".into(), json!(round3(edges_bbox.3)));
+
+    let mut silkscreen_front = Vec::new();
+    let mut silkscreen_back = Vec::new();
+    for track in &board.tracks {
+        if track.layer == LAYER_TOP_OVERLAY {
+            silkscreen_front.push(drawing_from_track(track));
+        } else if track.layer == LAYER_BOTTOM_OVERLAY {
+            silkscreen_back.push(drawing_from_track(track));
+        }
+    }
+    for arc in &board.arcs {
+        if arc.layer == LAYER_TOP_OVERLAY {
+            silkscreen_front.push(drawing_from_arc(arc));
+        } else if arc.layer == LAYER_BOTTOM_OVERLAY {
+            silkscreen_back.push(drawing_from_arc(arc));
+        }
+    }
+    let mut copper_tracks_front = Vec::new();
+    let mut copper_tracks_back = Vec::new();
+    for track in &board.tracks {
+        if track.polygon != NONE {
+            continue;
+        }
+        let item = json!({
+            "type": "segment",
+            "start": screen(track.start[0], track.start[1]),
+            "end": screen(track.end[0], track.end[1]),
+            "width": round3(track.width.max(0.05)),
+            "net": track.net,
+            "layer": track.layer
+        });
+        if track.layer == LAYER_TOP {
+            copper_tracks_front.push(item);
+        } else if track.layer == LAYER_BOTTOM {
+            copper_tracks_back.push(item);
+        }
+    }
+    let mut zones_front = Vec::new();
+    let mut zones_back = Vec::new();
+    for fill in &board.fills {
+        let svgpath = fill_svgpath(fill);
+        match fill.layer {
+            LAYER_TOP => zones_front.push(json!({
+                "type": "polygon",
+                "svgpath": svgpath,
+                "net": fill.net,
+                "layer": fill.layer
+            })),
+            LAYER_BOTTOM => zones_back.push(json!({
+                "type": "polygon",
+                "svgpath": svgpath,
+                "net": fill.net,
+                "layer": fill.layer
+            })),
+            LAYER_TOP_OVERLAY => silkscreen_front.push(json!({
+                "type": "polygon",
+                "svgpath": svgpath,
+                "layer": fill.layer
+            })),
+            LAYER_BOTTOM_OVERLAY => silkscreen_back.push(json!({
+                "type": "polygon",
+                "svgpath": svgpath,
+                "layer": fill.layer
+            })),
+            _ => {}
+        }
+    }
+
+    let data = json!({
+        "metadata": {
+            "title": title,
+            "revision": "",
+            "company": "",
+            "date": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+        },
+        "edges": edges,
+        "edges_bbox": Value::Object(bounds),
+        "footprints": footprints_json,
+        "silkscreen": {"F": silkscreen_front, "B": silkscreen_back},
+        "fabrication": {"F": [], "B": []},
+        "tracks": {"F": copper_tracks_front, "B": copper_tracks_back},
+        "zones": {"F": zones_front, "B": zones_back},
+        // No text primitives are emitted, but the viewer expects the key.
+        "font_data": {" ": {"w": 1.0, "l": []}},
+        "bom": {
+            "both": both,
+            "F": front,
+            "B": back,
+            "skipped": skipped,
+            "has_schematic": true
+        },
+        "ibom_version": "v2.3"
+    });
+    let group_count = groups.len();
+    let skipped_count = skipped.len();
+    (data, group_count, skipped_count)
+}
+
+fn choose_outline_layer(board: &ParsedBoard) -> Option<u8> {
+    let count = |layer: u8| {
+        board
+            .tracks
+            .iter()
+            .filter(|track| track.layer == layer)
+            .count()
+            + board.arcs.iter().filter(|arc| arc.layer == layer).count()
+    };
+    if count(LAYER_KEEP_OUT) > 1 {
+        return Some(LAYER_KEEP_OUT);
+    }
+    None
+}
+
+fn trim_bounds(mut bounds: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    if bounds.2 - bounds.0 < 1.0 {
+        bounds.0 -= 1.0;
+        bounds.2 += 1.0;
+    }
+    if bounds.3 - bounds.1 < 1.0 {
+        bounds.1 -= 1.0;
+        bounds.3 += 1.0;
+    }
+    bounds
+}
+
+fn board_bbox(edges: &[Value]) -> Option<(f64, f64, f64, f64)> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let mut include = |x: f64, y: f64| {
+        bounds = Some(match bounds {
+            Some((minx, miny, maxx, maxy)) => (minx.min(x), miny.min(y), maxx.max(x), maxy.max(y)),
+            None => (x, y, x, y),
+        });
+    };
+    for edge in edges {
+        if edge.get("type").and_then(Value::as_str) == Some("arc") {
+            let Some(center) = edge.get("start").and_then(Value::as_array) else {
+                continue;
+            };
+            let (Some(x), Some(y)) = (
+                center.first().and_then(Value::as_f64),
+                center.get(1).and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            let radius = edge.get("radius").and_then(Value::as_f64).unwrap_or(0.0);
+            include(x - radius, y - radius);
+            include(x + radius, y + radius);
+        } else {
+            for key in ["start", "end"] {
+                let Some(point) = edge.get(key).and_then(Value::as_array) else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (
+                    point.first().and_then(Value::as_f64),
+                    point.get(1).and_then(Value::as_f64),
+                ) else {
+                    continue;
+                };
+                include(x, y);
+            }
+        }
+    }
+    bounds.map(trim_bounds)
+}
+
+fn footprints_bounds(footprints: &[Footprint], margin: f64) -> Option<(f64, f64, f64, f64)> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for footprint in footprints {
+        let (minx, miny, maxx, maxy) = footprint.bbox;
+        bounds = Some(match bounds {
+            Some((a, b, c, d)) => (a.min(minx), b.min(miny), c.max(maxx), d.max(maxy)),
+            None => (minx, miny, maxx, maxy),
+        });
+    }
+    bounds.map(|(minx, miny, maxx, maxy)| {
+        trim_bounds((minx - margin, miny - margin, maxx + margin, maxy + margin))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn property_block(text: &str) -> Vec<u8> {
+        // Altium's length includes the trailing NUL terminator.
+        let mut bytes = ((text.len() + 1) as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(0);
+        bytes
+    }
+
+    #[test]
+    fn parses_component_properties_and_rotates_back_layer() {
+        let mut stream = property_block(
+            "|SOURCEDESIGNATOR=U1|PATTERN=LQFN-56|COMMENT=RP2040|X=100mil|Y=200mil|ROTATION=90|LAYER=BOTTOM|",
+        );
+        stream.extend(property_block(
+            "|SOURCEDESIGNATOR=R1|PATTERN=0402|COMMENT=10k|X=0mil|Y=0mil|ROTATION=0|LAYER=TOP|",
+        ));
+        let components = parse_components(&stream);
+        assert_eq!(components.len(), 2);
+        assert_eq!(components[0].refdes, "U1");
+        assert_eq!(components[0].pattern, "LQFN-56");
+        assert_eq!(components[0].comment, "RP2040");
+        assert!((components[0].x_mm - 2.54).abs() < 1e-9);
+        assert!((components[0].y_mm - 5.08).abs() < 1e-9);
+        assert_eq!(components[0].rotation, 90.0);
+        assert!(components[0].bottom);
+        assert!(!components[1].bottom);
+    }
+
+    #[test]
+    fn repairs_gbk_component_text_decoded_as_windows_1252() {
+        // "双向" in GBK is CB AB CF F2; older Chinese boards save component
+        // comments in that code page rather than UTF-8.
+        let mut raw = b"|SOURCEDESIGNATOR=D1|PATTERN=SOD-323|COMMENT=SOD-323 ".to_vec();
+        raw.extend_from_slice(&[0xcb, 0xab, 0xcf, 0xf2]);
+        raw.push(b'|');
+        let mut stream = ((raw.len() + 1) as u32).to_le_bytes().to_vec();
+        stream.extend_from_slice(&raw);
+        stream.push(0);
+        let components = parse_components(&stream);
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].comment, "SOD-323 双向");
+    }
+
+    #[test]
+    fn parses_track_record_and_screen_coordinates() {
+        let mut payload = vec![0u8; 37];
+        payload[0] = LAYER_KEEP_OUT;
+        payload[3..5].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        payload[5..7].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        payload[7..9].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        payload[13..17].copy_from_slice(&1_000_000i32.to_le_bytes());
+        payload[17..21].copy_from_slice(&2_000_000i32.to_le_bytes());
+        payload[21..25].copy_from_slice(&3_000_000i32.to_le_bytes());
+        payload[25..29].copy_from_slice(&4_000_000i32.to_le_bytes());
+        payload[29..33].copy_from_slice(&100_000i32.to_le_bytes());
+        let mut stream = vec![4u8];
+        stream.extend((payload.len() as u32).to_le_bytes());
+        stream.extend(payload);
+        let tracks = parse_tracks(&stream);
+        assert_eq!(tracks.len(), 1);
+        let track = &tracks[0];
+        assert_eq!(track.layer, LAYER_KEEP_OUT);
+        assert_eq!(track.component, NONE);
+        assert!((track.start[0] - 2.54).abs() < 1e-9);
+        assert!((track.start[1] - 5.08).abs() < 1e-9);
+        assert!((track.width - 0.254).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_board_shape_vertices_from_board6() {
+        let stream = property_block(
+            "|VX0=1000mil|VY0=2000mil|VX1=3000mil|VY1=2000mil|VX2=3000mil|VY2=4000mil|VX3=1000mil|VY3=4000mil|",
+        );
+        let outline = parse_board_outline(&stream);
+        assert_eq!(outline.len(), 4);
+        assert!((outline[0].x_mm - 25.4).abs() < 1e-6);
+        assert!((outline[0].y_mm - 50.8).abs() < 1e-6);
+        assert!((outline[2].y_mm - 101.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn renders_self_contained_viewer_with_embedded_data() {
+        let board = ParsedBoard::default();
+        let (pcbdata, _, _) = build_pcbdata(&board, "demo");
+        let html = render_html(&pcbdata).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("var pcbdata = {"));
+        assert!(html.contains("\"title\":\"demo\""));
+        assert!(!html.contains("///PCBDATA///"));
+        assert!(!html.contains("///CSS///"));
+        assert!(html.contains("window.onload"));
+        assert!(html.contains("id=\"clear-saved-checkboxes\""));
+        assert!(html.contains("window.clearSavedCheckboxStates"));
+    }
+
+    #[test]
+    fn each_soldering_map_export_gets_its_own_batch_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "seex-ibom-batch-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let first = create_wave_batch_dir(&root, "demo").unwrap();
+        let second = create_wave_batch_dir(&root, "demo").unwrap();
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(root.as_path()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_reference_pcbdoc_fixture_when_available() {
+        let Some(path) = std::env::var_os("SEEX_PCBDOC_FIXTURE") else {
+            return;
+        };
+        let bytes = fs::read(&path).unwrap();
+        let board = parse_pcbdoc_bytes(&bytes).unwrap();
+        assert!(!board.components.is_empty());
+        let (data, groups, _) = build_pcbdata(&board, "fixture");
+        assert!(groups > 0);
+        assert!(data["footprints"].as_array().unwrap().len() >= board.components.len());
+        let html = render_html(&data).unwrap();
+        assert!(html.contains("var pcbdata = {"));
+        if let Some(output) = std::env::var_os("SEEX_IBOM_OUT") {
+            let result = generate_interactive_bom(Path::new(&path), Path::new(&output)).unwrap();
+            assert!(result.html_path.is_file());
+        }
+    }
+}

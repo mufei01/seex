@@ -24,6 +24,68 @@ const LIST_WIDTH: f32 = 300.0;
 const PREVIEW_WIDTH: f32 = 420.0;
 const PREVIEW_HEIGHT: f32 = 280.0;
 
+/// Score a name against a search query. Contiguous substrings rank above
+/// in-order subsequence matches, and multiple whitespace-separated tokens must
+/// all match. Matching is case-insensitive, so `rp40` finds `RP2040`.
+fn fuzzy_name_score(query: &str, name: &str) -> Option<i64> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lowered_name = name.to_lowercase();
+    let mut total = 0i64;
+    for token in query.split_whitespace() {
+        if let Some(position) = lowered_name.find(token) {
+            let start_bonus = if position == 0 { 400 } else { 0 };
+            total += 1000 - (position as i64).min(500) + start_bonus;
+            continue;
+        }
+        // Not a contiguous substring: accept the characters in order with
+        // gaps (fzf-style fuzzy matching).
+        let mut cursor = 0usize;
+        let mut previous = 0usize;
+        let mut gaps = 0i64;
+        let mut matched = 0usize;
+        for ch in token.chars() {
+            let relative = lowered_name.get(cursor..)?.find(ch)?;
+            let at = cursor + relative;
+            if matched > 0 {
+                gaps += at.saturating_sub(previous + 1) as i64;
+            }
+            previous = at;
+            cursor = at + ch.len_utf8();
+            matched += 1;
+        }
+        total += 200 - gaps.min(150);
+    }
+    Some(total)
+}
+
+/// Returns `(original_index, name)` pairs so filtering never changes the
+/// selection index of the library entry behind a visible row.
+fn fuzzy_filter_names(names: &[String], query: &str) -> Vec<(usize, String)> {
+    if query.trim().is_empty() {
+        return names
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, name)| (index, name))
+            .collect();
+    }
+    let mut matches: Vec<(i64, usize, String)> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| {
+            fuzzy_name_score(query, name).map(|score| (score, index, name.clone()))
+        })
+        .collect();
+    matches.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    matches
+        .into_iter()
+        .map(|(_, index, name)| (index, name))
+        .collect()
+}
+
 /// What the open library is, from the file the user picked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpenedKind {
@@ -549,6 +611,7 @@ impl SeexUi {
     fn reset_view_state(&mut self) {
         self.library_selected = None;
         self.library_action = None;
+        self.refresh_input(InputSlot::LibrarySearch);
         self.device_edit_open = false;
         self.device_edit_rows.clear();
         self.device_edit_inputs.clear();
@@ -687,6 +750,7 @@ impl SeexUi {
         // library file the device deletions cascade into.
         let sch_path = self.library_sch_path.clone();
         let fp_path = self.library_fp_path.clone();
+        let search_input = self.input(InputSlot::LibrarySearch, window, cx);
         body = body.child(
             components::section(
                 div()
@@ -750,7 +814,7 @@ impl SeexUi {
                         this.library_split_drag = None;
                     }),
                 )
-                .child(self.entry_list_pane(cx))
+                .child(self.entry_list_pane(&search_input, cx))
                 .child(
                     div()
                         .id("library-splitter")
@@ -925,9 +989,15 @@ impl SeexUi {
             })
     }
 
-    /// The left pane: the open library's entries.
-    fn entry_list_pane(&mut self, cx: &mut Context<Self>) -> Div {
+    /// The left pane: the fuzzy name search and the open library's entries.
+    fn entry_list_pane(
+        &mut self,
+        search_input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let selected = self.library_selected;
+        let query = search_input.read(cx).value().to_string();
+        let filtered = !query.trim().is_empty();
         let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
 
         match self.library_open.as_ref() {
@@ -944,7 +1014,8 @@ impl SeexUi {
                         .iter()
                         .map(|symbol| symbol.name.clone())
                         .collect();
-                    rows = self.entry_rows(&names, selected, cx, rows);
+                    let matches = fuzzy_filter_names(&names, &query);
+                    rows = self.entry_rows(&matches, selected, cx, rows, filtered);
                 }
                 OpenedKind::FootprintLibrary => {
                     let names: Vec<String> = library
@@ -952,7 +1023,8 @@ impl SeexUi {
                         .iter()
                         .map(|footprint| footprint.name.clone())
                         .collect();
-                    rows = self.entry_rows(&names, selected, cx, rows);
+                    let matches = fuzzy_filter_names(&names, &query);
+                    rows = self.entry_rows(&matches, selected, cx, rows, filtered);
                 }
                 OpenedKind::AltiumSchLib | OpenedKind::AltiumPcbLib | OpenedKind::AltiumIntLib => {
                     let names: Vec<String> = library
@@ -960,7 +1032,8 @@ impl SeexUi {
                         .iter()
                         .map(|entry| entry.name.clone())
                         .collect();
-                    rows = self.entry_rows(&names, selected, cx, rows);
+                    let matches = fuzzy_filter_names(&names, &query);
+                    rows = self.entry_rows(&matches, selected, cx, rows, filtered);
                 }
                 OpenedKind::Binary => {
                     rows = rows.child(components::empty_state(locale::t(
@@ -971,12 +1044,37 @@ impl SeexUi {
             },
         }
 
+        let input = search_input.clone();
+        let search_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .w_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(components::form_input_compact(search_input)),
+            )
+            .child(components::small_button(
+                "clear-library-search",
+                locale::t("Clear", "清除"),
+                cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                    this.library_selected = None;
+                    cx.notify();
+                }),
+            ));
+
         div()
             .w(px(self.library_list_width))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .min_h(px(0.0))
+            .gap(px(8.0))
+            .child(search_row)
             .child(
                 div()
                     .id("entry-list-scroll")
@@ -993,21 +1091,26 @@ impl SeexUi {
             )
     }
 
-    /// One clickable row per entry name, the selected one filled.
+    /// One clickable row per matching entry name, keeping the original library
+    /// index so search results still select and edit the right entry.
     fn entry_rows(
         &mut self,
-        names: &[String],
+        entries: &[(usize, String)],
         selected: Option<usize>,
         cx: &mut Context<Self>,
         mut rows: Div,
+        filtered: bool,
     ) -> Div {
-        if names.is_empty() {
-            rows = rows.child(components::empty_state(locale::t(
-                "The library is empty",
-                "库是空的",
-            )));
+        if entries.is_empty() {
+            rows = rows.child(components::empty_state(if filtered {
+                locale::t("No names match the search", "没有匹配的名称")
+            } else {
+                locale::t("The library is empty", "库是空的")
+            }));
+            return rows;
         }
-        for (index, name) in names.iter().enumerate() {
+        for (index, name) in entries {
+            let index = *index;
             let is_selected = selected == Some(index);
             rows = rows.child(
                 div()
@@ -2936,7 +3039,7 @@ impl SeexUi {
 
 #[cfg(test)]
 mod tests {
-    use super::companion_schematic_library;
+    use super::{companion_schematic_library, fuzzy_filter_names, fuzzy_name_score};
 
     #[test]
     fn a_pcblib_pairs_with_the_schlib_of_the_same_name() {
@@ -2964,6 +3067,33 @@ mod tests {
             Some(dir.join("Demo.kicad_sym"))
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fuzzy_name_search_matches_substrings_subsequences_and_chinese() {
+        let names = vec![
+            "RP2040_A".to_string(),
+            "R_0603".to_string(),
+            "USB-C-16P".to_string(),
+            "电压检测芯片".to_string(),
+            "LPF".to_string(),
+        ];
+        let rp = fuzzy_filter_names(&names, "rp40");
+        assert_eq!(rp[0].0, 0);
+        assert!(rp.iter().all(|(index, _)| *index != 4));
+        let dc = fuzzy_filter_names(&names, "电压检测");
+        assert_eq!(dc[0].0, 3);
+        let usb = fuzzy_filter_names(&names, "usb");
+        assert_eq!(usb[0].0, 2);
+        assert!(fuzzy_filter_names(&names, "zzzz").is_empty());
+        assert!(fuzzy_name_score("RP2040", "rp2040_a").unwrap() > 1000);
+    }
+
+    #[test]
+    fn fuzzy_filter_keeps_library_indices_for_selection() {
+        let names = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let filtered = fuzzy_filter_names(&names, "b");
+        assert_eq!(filtered, vec![(1, "B".to_string())]);
     }
 }
 
