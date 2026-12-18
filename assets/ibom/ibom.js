@@ -12,9 +12,6 @@ var footprintIndexToHandler = {};
 var netsToHandler = {};
 var highlightedFootprints = [];
 var highlightedNet = null;
-// The net currently highlighted because the pointer rests on its copper;
-// leaving the net clears that highlight again.
-var hoveredNet = null;
 var lastClicked;
 
 function dbg(html) {
@@ -214,23 +211,34 @@ function clearHighlightedFootprints() {
   }
   highlightedFootprints = [];
   highlightedNet = null;
-  hoveredNet = null;
+}
+
+function hasSelection() {
+  return !!currentHighlightedRowId ||
+    (highlightedNet !== null && highlightedNet !== undefined) ||
+    highlightedFootprints.length > 0;
 }
 
 function createRowHighlightHandler(rowid, refs, net) {
   return function() {
     if (currentHighlightedRowId) {
-      if (currentHighlightedRowId == rowid) {
-        return;
+      var previous = document.getElementById(currentHighlightedRowId);
+      if (previous) {
+        previous.classList.remove("highlighted");
       }
-      document.getElementById(currentHighlightedRowId).classList.remove("highlighted");
     }
-    hoveredNet = null;
-    document.getElementById(rowid).classList.add("highlighted");
+    var row = document.getElementById(rowid);
+    if (!row) {
+      return;
+    }
+    row.classList.add("highlighted");
     currentHighlightedRowId = rowid;
     highlightedFootprints = refs ? refs.map(r => r[1]) : [];
     highlightedNet = net;
     drawHighlights();
+    // Selecting a row is a deliberate action; frame every component it
+    // contains in the board view so none of them is left off-screen.
+    fitViewToSelection();
     EventHandler.emitEvent(
       IBOM_EVENT_TYPES.HIGHLIGHT_EVENT,
       {
@@ -239,6 +247,20 @@ function createRowHighlightHandler(rowid, refs, net) {
         net: net
       });
   }
+}
+
+function setRowClickHandler(row, handler) {
+  // Keep `handler` as an argument of this helper: a closure created directly
+  // inside the populate loop would see the loop's final `var handler` value
+  // for every row and always select the last row.
+  row.onclick = function(event) {
+    if (event && event.target &&
+        (event.target.tagName === "INPUT" ||
+         (event.target.closest && event.target.closest("a")))) {
+      return;
+    }
+    handler();
+  };
 }
 
 function entryMatches(entry) {
@@ -501,8 +523,15 @@ function populateBomBody() {
   highlightHandlers = [];
   footprintIndexToHandler = {};
   netsToHandler = {};
-  currentHighlightedRowId = null;
-  var first = true;
+  // Rebuilding the table invalidates the old row ids. Drop any selection and
+  // the zoomed-in view that belonged to it instead of leaving a stale
+  // highlight on the board.
+  var hadSelection = hasSelection();
+  clearHighlightedFootprints();
+  if (hadSelection) {
+    drawHighlights();
+    resetAllTransforms();
+  }
   if (settings.bommode == "netlist") {
     bomtable = pcbdata.nets.slice();
   } else {
@@ -565,6 +594,9 @@ function populateBomBody() {
           var input = document.createElement("input");
           input.type = "checkbox";
           input.onchange = createCheckboxChangeHandler(checkbox, references, tr);
+          // Ticking a check-off column must not also select (and zoom to) the
+          // row; only clicking elsewhere in the row does that.
+          input.onclick = function(event) { event.stopPropagation(); };
           setBomCheckboxState(checkbox, input, references);
           if (input.checked && settings.darkenWhenChecked == checkbox) {
             tr.classList.add("checked");
@@ -618,15 +650,10 @@ function populateBomBody() {
     }
     bom.appendChild(tr);
     var handler = createRowHighlightHandler(tr.id, references, netname);
-    tr.onmousemove = handler;
-    // Leaving the row cancels the highlight it put on the PCB. Capture the
-    // row id through `this` because `tr` is function-scoped in this loop.
-    tr.onmouseleave = function() {
-      if (currentHighlightedRowId === this.id) {
-        clearHighlightedFootprints();
-        drawHighlights();
-      }
-    };
+    // Selection is click-only and sticky: moving the pointer onto a row or
+    // away from it changes nothing. Links and check-off boxes keep their own
+    // click behaviour.
+    setRowClickHandler(tr, handler);
     highlightHandlers.push({
       id: tr.id,
       handler: handler,
@@ -638,10 +665,6 @@ function populateBomBody() {
     }
     if (netname !== null) {
       netsToHandler[netname] = handler;
-    }
-    if ((filter || reflookup) && first) {
-      handler();
-      first = false;
     }
   }
   EventHandler.emitEvent(
@@ -711,6 +734,11 @@ function footprintsClicked(footprintIndexes) {
 }
 
 function netClicked(net) {
+  if (net === null || net === undefined) {
+    clearHighlightedFootprints();
+    resetAllTransforms();
+    return;
+  }
   if (net in netsToHandler) {
     netsToHandler[net]();
     smoothScrollToRow(currentHighlightedRowId);
@@ -718,37 +746,7 @@ function netClicked(net) {
     clearHighlightedFootprints();
     highlightedNet = net;
     drawHighlights();
-  }
-}
-
-// Transient net highlighting while the pointer rests on a track, pad or via.
-// `hoveredNet` remembers which net the pointer is responsible for so leaving
-// the copper (or the canvas) clears only that hover highlight, without
-// disturbing a footprint chosen from the BOM or with the keyboard.
-function setHoveredNet(net) {
-  if (net === null || net === undefined || net === "") {
-    clearPointerHighlight();
-    return;
-  }
-  if (net === hoveredNet) {
-    return;
-  }
-  clearHighlightedFootprints();
-  hoveredNet = net;
-  highlightedNet = net;
-  drawHighlights();
-}
-
-// Called when the pointer is no longer over a net or has left the canvas.
-function clearPointerHighlight() {
-  if (hoveredNet === null && highlightedNet === null && highlightedFootprints.length === 0) {
-    return;
-  }
-  hoveredNet = null;
-  if (currentHighlightedRowId === null) {
-    highlightedFootprints = [];
-    highlightedNet = null;
-    drawHighlights();
+    fitViewToSelection();
   }
 }
 
@@ -933,7 +931,6 @@ function changeBomMode(mode) {
     bomSortFunction = null;
     currentSortColumn = null;
     currentSortOrder = null;
-    clearHighlightedFootprints();
   }
   populateBomTable();
 }

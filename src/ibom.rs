@@ -2238,6 +2238,31 @@ mod tests {
     }
 
     #[test]
+    fn viewer_selection_is_click_driven_sticky_and_frames_the_selection() {
+        let (pcbdata, _, _) = build_pcbdata(
+            &ParsedBoard::default(),
+            "selection",
+            &WaveBomOptions::default(),
+        );
+        let html = render_html(&pcbdata, &WaveBomOptions::default()).unwrap();
+        // Rows select on click; pointer hover and mouse-leave no longer touch
+        // the selection, and copper hover highlighting is gone.
+        assert!(html.contains("function setRowClickHandler(row, handler)"));
+        assert!(html.contains("setRowClickHandler(tr, handler)"));
+        assert!(!html.contains("tr.onmousemove = handler"));
+        assert!(!html.contains("tr.onmouseleave"));
+        assert!(!html.contains("handleHoverMove"));
+        assert!(!html.contains("setHoveredNet"));
+        assert!(!html.contains("clearPointerHighlight"));
+        // Selecting a row or net frames it automatically, and clearing the
+        // selection resets both board views to the full board.
+        assert!(html.contains("function fitViewToSelection()"));
+        assert!(html.contains("fitViewToSelection();"));
+        assert!(html.contains("function resetAllTransforms()"));
+        assert!(html.contains("input.onclick = function(event) { event.stopPropagation(); };"));
+    }
+
+    #[test]
     fn each_soldering_map_export_gets_its_own_batch_folder() {
         let root = std::env::temp_dir().join(format!(
             "seex-ibom-batch-{}-{}",

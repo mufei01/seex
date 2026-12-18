@@ -640,6 +640,194 @@ function resizeAll() {
   if (typeof allcanvas === "undefined") return;
   resizeCanvas(allcanvas.front);
   resizeCanvas(allcanvas.back);
+  // Keep the selected parts framed when the window or a splitter is resized.
+  if (typeof hasSelection === "function" && hasSelection()) {
+    fitViewToSelection();
+  }
+}
+
+// ── Selection zoom ───────────────────────────────────────────────────────────
+// Clicking a BOM row selects every component in that row. Frame all of them in
+// the board view (and likewise for a selected net's tracks and pads).
+var FIT_VIEW_MARGIN = 0.86;
+var MAX_FIT_VIEW_ZOOM = 32;
+
+function includePoint(bounds, x, y) {
+  if (!bounds) return { minx: x, miny: y, maxx: x, maxy: y };
+  if (x < bounds.minx) bounds.minx = x;
+  if (y < bounds.miny) bounds.miny = y;
+  if (x > bounds.maxx) bounds.maxx = x;
+  if (y > bounds.maxy) bounds.maxy = y;
+  return bounds;
+}
+
+function includeBounds(bounds, other) {
+  if (!other) return bounds;
+  bounds = includePoint(bounds, other.minx, other.miny);
+  return includePoint(bounds, other.maxx, other.maxy);
+}
+
+// The footprint bbox follows the same pos / relpos / size / angle form as
+// pointWithinFootprintBbox: local positions are rotated by angle and offset by
+// pos.
+function footprintBoundsInBoard(footprint) {
+  var b = footprint.bbox;
+  if (!b || !b.size || !b.pos) return null;
+  var rel = b.relpos || [0, 0];
+  var angle = b.angle || 0;
+  var locals = [
+    [rel[0], rel[1]],
+    [rel[0] + b.size[0], rel[1]],
+    [rel[0], rel[1] + b.size[1]],
+    [rel[0] + b.size[0], rel[1] + b.size[1]],
+  ];
+  var bounds = null;
+  for (var local of locals) {
+    var v = rotateVector(local, -angle);
+    bounds = includePoint(bounds, b.pos[0] + v[0], b.pos[1] + v[1]);
+  }
+  return bounds;
+}
+
+function padBoundsInBoard(pad) {
+  var bounds = null;
+  var halfWidth = pad.size[0] / 2;
+  var halfHeight = pad.size[1] / 2;
+  var offset = pad.offset || [0, 0];
+  var locals = [
+    [-halfWidth, -halfHeight],
+    [halfWidth, -halfHeight],
+    [-halfWidth, halfHeight],
+    [halfWidth, halfHeight],
+  ];
+  for (var local of locals) {
+    var v = rotateVector([local[0] + offset[0], local[1] + offset[1]], pad.angle || 0);
+    bounds = includePoint(bounds, pad.pos[0] + v[0], pad.pos[1] + v[1]);
+  }
+  return bounds;
+}
+
+function includeTrackInBounds(bounds, track) {
+  var halfWidth = (track.width || 0) / 2;
+  bounds = includePoint(bounds, track.start[0] - halfWidth, track.start[1] - halfWidth);
+  bounds = includePoint(bounds, track.start[0] + halfWidth, track.start[1] + halfWidth);
+  bounds = includePoint(bounds, track.end[0] - halfWidth, track.end[1] - halfWidth);
+  return includePoint(bounds, track.end[0] + halfWidth, track.end[1] + halfWidth);
+}
+
+function includeZoneInBounds(bounds, zone) {
+  if (zone.polygons) {
+    for (var polygon of zone.polygons) {
+      for (var point of polygon) {
+        bounds = includePoint(bounds, point[0], point[1]);
+      }
+    }
+  } else if (zone.svgpath) {
+    // The exporter's solid-fill zones use a polygonal "M ... L ... Z" path;
+    // its coordinate pairs are enough for a bounding box.
+    var numbers = zone.svgpath.match(/-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+    if (numbers && numbers.length % 2 === 0) {
+      for (var i = 0; i < numbers.length; i += 2) {
+        bounds = includePoint(bounds, Number(numbers[i]), Number(numbers[i + 1]));
+      }
+    }
+  }
+  return bounds;
+}
+
+function selectionBoardBounds() {
+  var bounds = null;
+  if (highlightedFootprints && highlightedFootprints.length > 0) {
+    for (var index of highlightedFootprints) {
+      var footprint = pcbdata.footprints[index];
+      if (footprint) {
+        bounds = includeBounds(bounds, footprintBoundsInBoard(footprint));
+      }
+    }
+    return bounds;
+  }
+  if (highlightedNet === null || highlightedNet === undefined) {
+    return null;
+  }
+  for (var layer of ["F", "B"]) {
+    if (pcbdata.tracks && pcbdata.tracks[layer]) {
+      for (var track of pcbdata.tracks[layer]) {
+        if (track.net === highlightedNet) {
+          bounds = includeTrackInBounds(bounds, track);
+        }
+      }
+    }
+    if (pcbdata.zones && pcbdata.zones[layer]) {
+      for (var zone of pcbdata.zones[layer]) {
+        if (zone.net === highlightedNet) {
+          bounds = includeZoneInBounds(bounds, zone);
+        }
+      }
+    }
+  }
+  for (var fp of pcbdata.footprints) {
+    for (var pad of fp.pads) {
+      if (pad.net === highlightedNet) {
+        bounds = includeBounds(bounds, padBoundsInBoard(pad));
+      }
+    }
+  }
+  return bounds;
+}
+
+function resetAllTransforms() {
+  if (typeof allcanvas === "undefined") return;
+  resetTransform(allcanvas.front);
+  resetTransform(allcanvas.back);
+}
+
+function fitViewToSelection() {
+  var bounds = selectionBoardBounds();
+  if (!bounds) {
+    resetAllTransforms();
+    return;
+  }
+  var rotated = applyRotation(bounds);
+  var fitted = false;
+  for (var name of ["front", "back"]) {
+    var layerdict = allcanvas[name];
+    var width = layerdict.bg.width;
+    var height = layerdict.bg.height;
+    if (!width || !height) continue;
+    var t = layerdict.transform;
+    var baseX1 = t.s * rotated.minx;
+    var baseX2 = t.s * rotated.maxx;
+    var x1, x2;
+    if (layerdict.layer == "B") {
+      // The back view is mirrored before it is translated.
+      x1 = -(t.x + baseX2);
+      x2 = -(t.x + baseX1);
+    } else {
+      x1 = t.x + baseX1;
+      x2 = t.x + baseX2;
+    }
+    var y1 = t.y + t.s * rotated.miny;
+    var y2 = t.y + t.s * rotated.maxy;
+    var boxWidth = Math.max(x2 - x1, 1e-6);
+    var boxHeight = Math.max(y2 - y1, 1e-6);
+    var zoom = Math.min(width * FIT_VIEW_MARGIN / boxWidth,
+                        height * FIT_VIEW_MARGIN / boxHeight);
+    if (!isFinite(zoom) || zoom <= 0) continue;
+    zoom = Math.min(zoom, MAX_FIT_VIEW_ZOOM);
+    // A transform maps an unzoomed point U to zoom * (pan + U), so centering
+    // the selection and setting its zoom needs no change to the base scale
+    // (transform.s / transform.x / transform.y) the rest of the renderer uses.
+    t.zoom = zoom;
+    t.panx = width / (2 * zoom) - (x1 + x2) / 2;
+    t.pany = height / (2 * zoom) - (y1 + y2) / 2;
+    redrawCanvas(layerdict);
+    fitted = true;
+  }
+  if (!fitted) {
+    // Both board canvases are hidden (BOM-only layout); keep the selection on
+    // the highlight canvases so it is still there when the board comes back.
+    drawHighlights();
+  }
 }
 
 function pointWithinDistanceToSegment(x, y, x1, y1, x2, y2, d) {
@@ -709,9 +897,9 @@ function netHitScan(layer, x, y, tolerance) {
       }
     }
   }
-  // Hovering is easier with a few pixels of slack around thin tracks: try
-  // the tolerant pass only when nothing lies directly under the pointer, so
-  // the slack can never steal a hit from the copper actually under the mouse.
+  // Clicking thin tracks is easier with a few pixels of slack: try the
+  // tolerant pass only when nothing lies directly under the pointer, so the
+  // slack can never steal a hit from the copper actually under the mouse.
   if (tolerance > 0 && settings.renderTracks && pcbdata.tracks) {
     for(var track of pcbdata.tracks[layer]) {
       if (!hasNet(track)) continue;
@@ -757,10 +945,6 @@ function handlePointerDown(e, layerdict) {
     e.offsetY = e.pageY - e.currentTarget.offsetTop;
   }
 
-  // A drag pans the board, so the transient hover highlight no longer
-  // matches the copper under the pointer.
-  clearPointerHighlight();
-
   layerdict.pointerStates[e.pointerId] = {
     distanceTravelled: 0,
     lastX: e.offsetX,
@@ -782,13 +966,13 @@ function eventBoardCoordinates(e, layerdict) {
   return rotateVector([x, y], -settings.boardRotation);
 }
 
-// A couple of screen pixels of slack makes thin tracks easy to hover without
+// A couple of screen pixels of slack makes thin tracks easy to click without
 // changing the exact copper hit test.
-var HOVER_TOLERANCE_PX = 3;
+var CLICK_TOLERANCE_PX = 3;
 
-function pointerTolerance(layerdict) {
+function clickTolerance(layerdict) {
   var t = layerdict.transform;
-  return HOVER_TOLERANCE_PX * devicePixelRatio / (Math.abs(t.s) * t.zoom);
+  return CLICK_TOLERANCE_PX * devicePixelRatio / (Math.abs(t.s) * t.zoom);
 }
 
 function handleMouseClick(e, layerdict) {
@@ -799,51 +983,30 @@ function handleMouseClick(e, layerdict) {
   }
 
   var v = eventBoardCoordinates(e, layerdict);
+  var net = null;
   if ("nets" in pcbdata) {
-    var net = netHitScan(layerdict.layer, ...v, pointerTolerance(layerdict));
-    if (net !== highlightedNet) {
-      netClicked(net);
-    }
+    net = netHitScan(layerdict.layer, ...v, clickTolerance(layerdict));
   }
-  if (highlightedNet === null) {
-    var footprints = bboxHitScan(layerdict.layer, ...v);
-    if (footprints.length > 0) {
-      footprintsClicked(footprints);
-    }
-  }
-}
-
-function handleHoverMove(e, layerdict) {
-  if (e.pointerType === "touch") {
+  if (net !== null) {
+    netClicked(net);
     return;
   }
-  // Do not chase the pointer while it is panning with a button held down.
-  if (Object.keys(layerdict.pointerStates).length > 0) {
+  var footprints = bboxHitScan(layerdict.layer, ...v);
+  if (footprints.length > 0) {
+    footprintsClicked(footprints);
     return;
   }
-  if (!("nets" in pcbdata)) {
-    return;
+  // A click on empty board space is a deliberate clear: drop the sticky
+  // selection and return both views to the full board.
+  if (hasSelection()) {
+    clearHighlightedFootprints();
+    resetAllTransforms();
   }
-  if (!e.hasOwnProperty("offsetX")) {
-    e.offsetX = e.pageX - e.currentTarget.offsetLeft;
-    e.offsetY = e.pageY - e.currentTarget.offsetTop;
-  }
-  var v = eventBoardCoordinates(e, layerdict);
-  var net = netHitScan(layerdict.layer, ...v, pointerTolerance(layerdict));
-  setHoveredNet(net);
 }
 
 function handlePointerLeave(e, layerdict) {
   e.preventDefault();
   e.stopPropagation();
-
-  // pointerout also fires while moving between the stacked canvases inside
-  // one board view; only clear the hover when the pointer really leaves it.
-  var leftCanvas = e.type === "pointerleave" || e.type === "pointercancel" ||
-    (e.type === "pointerout" && !(e.relatedTarget && e.currentTarget.contains(e.relatedTarget)));
-  if (leftCanvas) {
-    clearPointerHighlight();
-  }
 
   if (!settings.redrawOnDrag) {
     redrawCanvas(layerdict);
@@ -976,7 +1139,6 @@ function handleMouseWheel(e, layerdict) {
   var zoomd = (1 - m) / t.zoom;
   t.panx += devicePixelRatio * e.offsetX * zoomd;
   t.pany += devicePixelRatio * e.offsetY * zoomd;
-  clearPointerHighlight();
   redrawCanvas(layerdict);
 }
 
@@ -986,7 +1148,6 @@ function addMouseHandlers(div, layerdict) {
   });
   div.addEventListener("pointermove", function(e) {
     handlePointerMove(e, layerdict);
-    handleHoverMove(e, layerdict);
   });
   div.addEventListener("pointerup", function(e) {
     handlePointerUp(e, layerdict);

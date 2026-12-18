@@ -687,7 +687,11 @@ impl SeexUi {
                             |o| o.redraw_on_drag = !o.redraw_on_drag,
                             cx,
                         )),
-                );
+                )
+                .child(group_hint(
+                    "“Continuous redraw on drag” redraws the board while you pan it. With it off, the board is redrawn only when you release the mouse button — lighter on CPU, but the view stands still while dragging.",
+                    "「拖动时连续重绘」控制平移板图时是否实时重绘：开启后拖动过程中板图跟着鼠标平滑移动；关闭后拖动时画面不动，松开鼠标才重绘，可减少大板图的 CPU 占用。",
+                ));
 
             let rotation = div()
                 .flex()
