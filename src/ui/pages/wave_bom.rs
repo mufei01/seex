@@ -122,8 +122,8 @@ impl SeexUi {
                     .text_size(px(SMALL))
                     .text_color(theme::muted())
                     .child(locale::t(
-                        "Reads Altium Designer .PcbDoc files directly — no Altium installation or running AD is required. The generated HTML works offline.",
-                        "直接读取 Altium Designer 的 .PcbDoc 文件，无需安装或打开 AD；生成的 HTML 离线可用，可交互高亮器件并导出 BOM。",
+                        "Reads Altium Designer .PcbDoc files directly — no Altium installation or running AD is required. The generated HTML works offline. Move the pointer over a track or pad to highlight its whole net; moving away clears the highlight.",
+                        "直接读取 Altium Designer 的 .PcbDoc 文件，无需安装或打开 AD；生成的 HTML 离线可用，可交互高亮器件并导出 BOM。鼠标移到走线或焊盘上会高亮整条网络，移开后取消高亮。",
                     )),
             );
         if running {

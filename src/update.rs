@@ -25,6 +25,67 @@ use std::time::Duration;
 
 const DOWNLOAD_BASE: &str = "https://github.com/mufei01/seex/releases/download";
 
+/// GitHub's release endpoints for this repository. The same URLs are used
+/// through the mirror: GitHub's API and release assets are served through
+/// gh-proxy, so both the update check and the download can avoid contacting
+/// GitHub directly.
+pub const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/mufei01/seex/releases/latest";
+pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/mufei01/seex/releases/latest";
+pub const MIRROR_BASE: &str = "https://gh-proxy.com/";
+
+/// Where update checks and downloads go: straight to GitHub (the original URL)
+/// or through the GitHub proxy selected by the user.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum UpdateSource {
+    #[default]
+    GitHub,
+    Mirror,
+}
+
+impl UpdateSource {
+    /// Reads the value stored in the config. Anything other than "mirror"
+    /// falls back to the original GitHub URL so a stale or hand-edited config
+    /// never breaks update checks.
+    pub fn from_config(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("mirror") {
+            Self::Mirror
+        } else {
+            Self::GitHub
+        }
+    }
+
+    pub fn as_config(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::Mirror => "mirror",
+        }
+    }
+
+    /// Sends `url` through the selected source. A URL that is already on the
+    /// mirror is left alone so repeated calls cannot double-prefix it.
+    pub fn rewrite_url(self, url: &str) -> String {
+        match self {
+            Self::GitHub => url.to_string(),
+            Self::Mirror => {
+                if url.starts_with(MIRROR_BASE) {
+                    url.to_string()
+                } else {
+                    format!("{MIRROR_BASE}{url}")
+                }
+            }
+        }
+    }
+
+    pub fn api_url(self) -> String {
+        self.rewrite_url(GITHUB_RELEASES_API_URL)
+    }
+
+    pub fn web_url(self) -> String {
+        self.rewrite_url(GITHUB_RELEASES_WEB_URL)
+    }
+}
+
 /// The asset a release of `tag` ships for `os` / `arch`, named the way the
 /// release workflow names it (`seex-<tag>-<os>-<arch>.exe` on Windows,
 /// `.tar.gz` elsewhere). `None` for a platform that has no build.
@@ -50,24 +111,24 @@ pub fn asset_url(tag: &str, asset: &str) -> String {
     format!("{DOWNLOAD_BASE}/{tag}/{asset}")
 }
 
-/// The download URL for this build's asset: the release's own asset list when
-/// it has that name, otherwise the URL the release workflow's naming implies
-/// (the list is missing when the update check came from the web fallback).
-pub fn release_asset_url(tag: &str, assets: &[(String, String)]) -> Option<String> {
-    release_asset_url_for(tag, std::env::consts::OS, std::env::consts::ARCH, assets)
-}
-
-pub fn release_asset_url_for(
+/// The download URL for this build's asset, rewritten for the update source
+/// the user picked. The release asset list already carries the full GitHub
+/// URL; when that list is missing (the web fallback), the URL the release
+/// workflow's naming implies is used instead.
+pub fn release_asset_url_for_source(
+    source: UpdateSource,
     tag: &str,
     os: &str,
     arch: &str,
     assets: &[(String, String)],
 ) -> Option<String> {
     let asset = asset_name(tag, os, arch)?;
-    if let Some((_, url)) = assets.iter().find(|(name, _)| name == &asset) {
-        return Some(url.clone());
-    }
-    Some(asset_url(tag, &asset))
+    let original = assets
+        .iter()
+        .find(|(name, _)| name == &asset)
+        .map(|(_, url)| url.clone())
+        .unwrap_or_else(|| asset_url(tag, &asset));
+    Some(source.rewrite_url(&original))
 }
 
 /// Downloads `url` into a folder under the system temp directory, reporting
@@ -337,19 +398,94 @@ mod tests {
             ),
         ];
         assert_eq!(
-            release_asset_url_for("v6.0.0", "linux", "x86_64", &assets).as_deref(),
+            release_asset_url_for_source(
+                UpdateSource::GitHub,
+                "v6.0.0",
+                "linux",
+                "x86_64",
+                &assets
+            )
+            .as_deref(),
             Some("https://example.test/linux.tar.gz")
         );
         // No asset list (web fallback): the URL the workflow naming implies.
         assert_eq!(
-            release_asset_url_for("v6.0.0", "windows", "x86_64", &[]).as_deref(),
+            release_asset_url_for_source(UpdateSource::GitHub, "v6.0.0", "windows", "x86_64", &[])
+                .as_deref(),
             Some(
                 "https://github.com/mufei01/seex/releases/download/v6.0.0/seex-v6.0.0-windows-x86_64.exe"
             )
         );
         assert_eq!(
-            release_asset_url_for("v6.0.0", "linux", "riscv64", &[]),
+            release_asset_url_for_source(UpdateSource::GitHub, "v6.0.0", "linux", "riscv64", &[]),
             None
+        );
+    }
+
+    #[test]
+    fn mirror_source_rewrites_the_check_and_download_urls() {
+        assert_eq!(UpdateSource::from_config("github"), UpdateSource::GitHub);
+        assert_eq!(UpdateSource::from_config("mirror"), UpdateSource::Mirror);
+        assert_eq!(UpdateSource::from_config(" MIRROR "), UpdateSource::Mirror);
+        assert_eq!(UpdateSource::from_config(""), UpdateSource::GitHub);
+        assert_eq!(UpdateSource::Mirror.as_config(), "mirror");
+        assert_eq!(UpdateSource::GitHub.as_config(), "github");
+
+        assert_eq!(
+            UpdateSource::Mirror.api_url(),
+            "https://gh-proxy.com/https://api.github.com/repos/mufei01/seex/releases/latest"
+        );
+        assert_eq!(
+            UpdateSource::GitHub.api_url(),
+            "https://api.github.com/repos/mufei01/seex/releases/latest"
+        );
+        assert_eq!(
+            UpdateSource::Mirror.web_url(),
+            "https://gh-proxy.com/https://github.com/mufei01/seex/releases/latest"
+        );
+
+        let mine = asset_name("v7.3.1", "windows", "x86_64").unwrap();
+        let mirror =
+            release_asset_url_for_source(UpdateSource::Mirror, "v7.3.1", "windows", "x86_64", &[])
+                .unwrap();
+        assert_eq!(
+            mirror,
+            format!(
+                "https://gh-proxy.com/https://github.com/mufei01/seex/releases/download/v7.3.1/{mine}"
+            )
+        );
+        // A URL already routed through the mirror is not prefixed twice.
+        assert_eq!(UpdateSource::Mirror.rewrite_url(&mirror), mirror);
+
+        // The release asset list wins over the naming convention and is
+        // routed through the selected source too.
+        let listed = vec![(
+            mine,
+            "https://github.com/mufei01/seex/releases/download/x/asset.exe".to_string(),
+        )];
+        assert_eq!(
+            release_asset_url_for_source(
+                UpdateSource::Mirror,
+                "v7.3.1",
+                "windows",
+                "x86_64",
+                &listed,
+            )
+            .as_deref(),
+            Some(
+                "https://gh-proxy.com/https://github.com/mufei01/seex/releases/download/x/asset.exe"
+            )
+        );
+        assert_eq!(
+            release_asset_url_for_source(
+                UpdateSource::GitHub,
+                "v7.3.1",
+                "windows",
+                "x86_64",
+                &listed,
+            )
+            .as_deref(),
+            Some("https://github.com/mufei01/seex/releases/download/x/asset.exe")
         );
     }
 

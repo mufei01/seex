@@ -15,6 +15,9 @@ pub struct AppConfig {
     pub monitor: MonitorConfig,
     pub ui_language: String,
     pub theme: String,
+    /// Where update checks and downloads go: `"github"` for the original
+    /// GitHub URLs, or `"mirror"` for the gh-proxy mirror source.
+    pub update_source: String,
     /// The Roman-script face chosen on the Font page; `None` keeps the
     /// platform's own UI face.
     pub latin_font: Option<String>,
@@ -29,6 +32,7 @@ impl Default for AppConfig {
             monitor: MonitorConfig::default(),
             ui_language: "english".to_string(),
             theme: "pink".to_string(),
+            update_source: "github".to_string(),
             latin_font: None,
             han_font: None,
         }
@@ -287,5 +291,14 @@ mod tests {
             serde_json::from_str(r#"{"target":"kicad","output_path":"D:/old"}"#).unwrap();
         assert_eq!(legacy.altium_output_path, "");
         assert_eq!(legacy.output_path_for("cadence"), "D:/old");
+    }
+
+    #[test]
+    fn an_old_config_without_an_update_source_uses_the_original_url() {
+        let config: AppConfig = serde_json::from_str(r#"{"theme":"mist"}"#).unwrap();
+        assert_eq!(config.update_source, "github");
+
+        let config: AppConfig = serde_json::from_str(r#"{"update_source":"mirror"}"#).unwrap();
+        assert_eq!(config.update_source, "mirror");
     }
 }

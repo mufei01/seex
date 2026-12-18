@@ -26,11 +26,10 @@ use crate::part_metadata::PartMetadataState;
 use crate::ui::fonts::FontSlot;
 use crate::ui::locale::{self, Lang};
 use crate::ui::{comic, components, fonts, theme};
+use crate::update::UpdateSource;
 
 pub const PATTERN_QUICK: &str = "regex:(?m)^(C\\d{3,})$";
 pub const PATTERN_FULL: &str = "regex:编号[：:]\\s*(C\\d+)";
-const RELEASES_API_URL: &str = "https://api.github.com/repos/mufei01/seex/releases/latest";
-const RELEASES_WEB_URL: &str = "https://github.com/mufei01/seex/releases/latest";
 /// How long after start-up the first background update check runs, and how
 /// often it asks again. The check used to happen only when someone pressed the
 /// button on the More page, so a release could sit unnoticed indefinitely.
@@ -145,6 +144,9 @@ impl ColorSlot {
 pub struct UpdateState {
     pub checking: bool,
     pub checked: bool,
+    /// The source the current answer (or the in-flight request) belongs to.
+    /// A result that arrives after the user switched sources is discarded.
+    pub source: UpdateSource,
     pub latest_version: Option<String>,
     pub release_url: Option<String>,
     /// Where this build's release asset can be downloaded; `None` for a
@@ -338,6 +340,9 @@ pub struct SeexUi {
     pub clear_confirm: bool,
     last_theme_check: Instant,
     pub update_state: Arc<Mutex<UpdateState>>,
+    /// Update checks and downloads go either straight to GitHub or through
+    /// the mirror selected in Settings → About & updates.
+    pub update_source: UpdateSource,
     /// When the next background update check falls due.
     next_update_check: Instant,
     pub theme_preset: String,
@@ -745,6 +750,7 @@ impl SeexUi {
             clear_confirm: false,
             last_theme_check: Instant::now(),
             update_state: Arc::new(Mutex::new(UpdateState::default())),
+            update_source: UpdateSource::from_config(&config.update_source),
             next_update_check: Instant::now() + UPDATE_CHECK_DELAY,
             theme_preset: theme::normalize_theme_name(&config.theme),
             schematic_stroke_color: config.export.schematic_stroke_color,
@@ -1200,14 +1206,15 @@ impl SeexUi {
         }
     }
 
-    /// Asks GitHub once the interval has passed. Nobody has to go looking for a
-    /// release: the answer is announced in the status bar.
+    /// Asks the selected source once the interval has passed. Nobody has to go
+    /// looking for a release: the answer is announced in the status bar.
     fn check_for_updates_when_due(&mut self) {
         if Instant::now() < self.next_update_check {
             return;
         }
-        self.next_update_check = Instant::now() + UPDATE_CHECK_INTERVAL;
-        self.run_update_check(false);
+        if self.run_update_check(false) {
+            self.next_update_check = Instant::now() + UPDATE_CHECK_INTERVAL;
+        }
     }
 
     fn sync_system_theme(&mut self, cx: &mut Context<Self>) {
@@ -1236,25 +1243,30 @@ impl SeexUi {
         }
     }
 
-    /// Asks GitHub for the latest release on a worker thread, exactly as the
-    /// egui page did, and parks the answer where the Updates panel reads it.
-    /// This is the button on the More page, so a failure is worth reporting.
+    /// Asks the selected update source for the latest release on a worker
+    /// thread and parks the answer where the Updates panel reads it. This is
+    /// the button on the More page, so a failure is worth reporting.
     pub fn start_update_check(&self) {
-        self.run_update_check(true);
+        let _ = self.run_update_check(true);
     }
 
     /// The check itself. A background one keeps quiet when it cannot reach
-    /// GitHub: an error the user never asked for, on a page they never opened,
-    /// is worse than no answer at all.
-    fn run_update_check(&self, report_errors: bool) {
+    /// the source: an error the user never asked for, on a page they never
+    /// opened, is worse than no answer at all. Returns whether a request was
+    /// actually started.
+    fn run_update_check(&self, report_errors: bool) -> bool {
+        let source = self.update_source;
         if let Ok(mut state) = self.update_state.lock() {
             if state.checking {
-                return;
+                return false;
             }
             // The last answer stays on screen while the new one is on its way,
             // so a reminder does not blink out every time the check re-runs.
             state.checking = true;
             state.error = None;
+            state.source = source;
+        } else {
+            return false;
         }
 
         let state = Arc::clone(&self.update_state);
@@ -1264,11 +1276,17 @@ impl SeexUi {
                     .enable_all()
                     .build()
                     .map_err(|error| error.to_string())?;
-                runtime.block_on(async { fetch_latest_release().await })
+                runtime.block_on(async { fetch_latest_release(source).await })
             })();
 
             if let Ok(mut state) = state.lock() {
                 state.checking = false;
+                // The user picked another source while this request was in
+                // flight. Drop the stale answer; the next tick asks the new
+                // source because `next_update_check` was made due.
+                if state.source != source {
+                    return;
+                }
                 state.checked = true;
                 match result {
                     Ok(release) => {
@@ -1277,8 +1295,13 @@ impl SeexUi {
                             .iter()
                             .map(|asset| (asset.name.clone(), asset.browser_download_url.clone()))
                             .collect();
-                        state.asset_url =
-                            crate::update::release_asset_url(&release.tag_name, &assets);
+                        state.asset_url = crate::update::release_asset_url_for_source(
+                            source,
+                            &release.tag_name,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            &assets,
+                        );
                         state.latest_version =
                             Some(release.tag_name.trim_start_matches('v').to_string());
                         state.release_url = Some(release.html_url);
@@ -1291,11 +1314,48 @@ impl SeexUi {
                 }
             }
         });
+        true
+    }
+
+    /// Switches between the original GitHub URLs and the mirror. Any answer
+    /// shown for the previous source is dropped and a fresh check is queued
+    /// immediately, so the buttons always reflect the source now selected.
+    pub fn set_update_source(&mut self, source: UpdateSource, cx: &mut Context<Self>) {
+        if self.update_source == source {
+            return;
+        }
+        self.update_source = source;
+        self.mark_config_dirty();
+        let mut should_recheck = true;
+        if let Ok(mut state) = self.update_state.lock() {
+            state.source = source;
+            if state.updating {
+                // Never disturb a download already in flight; the new source
+                // takes effect on the next check.
+                should_recheck = false;
+            } else {
+                state.latest_version = None;
+                state.release_url = None;
+                state.asset_url = None;
+                state.install_error = None;
+                state.error = None;
+                state.checked = false;
+            }
+        }
+        if should_recheck {
+            self.next_update_check = Instant::now();
+            // Start the check for the new source right away and report a
+            // failure, since the user just asked for this source explicitly.
+            if self.run_update_check(true) {
+                self.next_update_check = Instant::now() + UPDATE_CHECK_INTERVAL;
+            }
+        }
+        cx.notify();
     }
 
     /// The newer release to tell the user about, with the page that offers it.
     /// `None` while the check is in flight, when the build is current, and when
-    /// the check could not reach GitHub.
+    /// the check could not reach the update source.
     pub fn available_update(&self) -> Option<(String, String)> {
         let state = self.update_state.lock().ok()?;
         let latest = state.latest_version.clone()?;
@@ -1305,7 +1365,7 @@ impl SeexUi {
         let url = state
             .release_url
             .clone()
-            .unwrap_or_else(|| RELEASES_WEB_URL.to_string());
+            .unwrap_or_else(|| crate::update::GITHUB_RELEASES_WEB_URL.to_string());
         Some((latest, url))
     }
 
@@ -1650,6 +1710,7 @@ impl SeexUi {
                 &state,
                 locale::lang(),
                 self.theme_preset.clone(),
+                self.update_source,
                 self.schematic_stroke_color,
                 self.schematic_fill_color,
                 self.font_latin_choice.clone(),
@@ -2330,6 +2391,7 @@ pub fn snapshot_config(
     state: &MonitorState,
     language: Lang,
     theme: String,
+    update_source: UpdateSource,
     schematic_stroke_color: [u8; 3],
     schematic_fill_color: Option<[u8; 3]>,
     latin_font: Option<String>,
@@ -2380,6 +2442,7 @@ pub fn snapshot_config(
             Lang::Zh => "chinese".to_string(),
         },
         theme,
+        update_source: update_source.as_config().to_string(),
         latin_font,
         han_font,
     }
@@ -2487,10 +2550,15 @@ pub fn version_is_newer(latest: &str, current: &str) -> bool {
     false
 }
 
-pub async fn fetch_latest_release() -> Result<GitHubRelease, String> {
-    let client = reqwest::Client::new();
+pub async fn fetch_latest_release(source: UpdateSource) -> Result<GitHubRelease, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let api_url = source.api_url();
     let api_response = client
-        .get(RELEASES_API_URL)
+        .get(&api_url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "seex")
         .send()
@@ -2506,7 +2574,7 @@ pub async fn fetch_latest_release() -> Result<GitHubRelease, String> {
 
     let api_status = api_response.status();
     let web_response = client
-        .get(RELEASES_WEB_URL)
+        .get(source.web_url())
         .header("User-Agent", "seex")
         .send()
         .await

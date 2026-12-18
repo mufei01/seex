@@ -6,6 +6,7 @@ use gpui::*;
 use crate::ui::app::{SeexUi, version_is_newer};
 use crate::ui::locale::{self, Lang};
 use crate::ui::{components, theme};
+use crate::update::UpdateSource;
 
 const BODY: f32 = 20.0;
 const SMALL: f32 = 14.0;
@@ -114,6 +115,7 @@ impl SeexUi {
             .lock()
             .map(|state| state.clone())
             .unwrap_or_default();
+        let source = self.update_source;
 
         let mut body = div()
             .flex()
@@ -158,6 +160,52 @@ impl SeexUi {
                         .into_any_element()
                     }),
             );
+        // Update source: the original GitHub URLs or the GitHub proxy
+        // mirror. The choice applies to both the release check and the
+        // asset download, and is saved in the config.
+        body = body
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .w_full()
+                        .gap(px(10.0))
+                        .text_size(px(BODY))
+                        .text_color(theme::text_color())
+                        .child(
+                            div()
+                                .text_color(theme::muted())
+                                .child(locale::t("Update source:", "更新源:")),
+                        )
+                        .child(components::selectable(
+                            "update-source-github",
+                            locale::t("Original URL", "原网址"),
+                            source == UpdateSource::GitHub,
+                            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                this.set_update_source(UpdateSource::GitHub, cx);
+                            }),
+                        ))
+                        .child(components::selectable(
+                            "update-source-mirror",
+                            locale::t("Mirror (gh-proxy.com)", "镜像源 (gh-proxy.com)"),
+                            source == UpdateSource::Mirror,
+                            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                this.set_update_source(UpdateSource::Mirror, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(SMALL))
+                        .text_color(theme::muted())
+                        .child(locale::t(
+                            "The original URL checks and downloads from GitHub; the mirror goes through gh-proxy.com. Switching sources checks again immediately. Updates are checked automatically on every start-up (and every 6 hours); the manual Check for updates button stays available.",
+                            "原网址直接从 GitHub 检查并下载更新；镜像源通过 gh-proxy.com 访问。切换后会立即重新检查。每次启动软件都会自动检查更新（之后每 6 小时一次），也可随时点击「检查更新」。",
+                        )),
+                );
 
         if let Some(error) = update.error {
             body = body.child(

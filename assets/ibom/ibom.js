@@ -12,6 +12,9 @@ var footprintIndexToHandler = {};
 var netsToHandler = {};
 var highlightedFootprints = [];
 var highlightedNet = null;
+// The net currently highlighted because the pointer rests on its copper;
+// leaving the net clears that highlight again.
+var hoveredNet = null;
 var lastClicked;
 
 function dbg(html) {
@@ -203,11 +206,15 @@ function createCheckboxChangeHandler(checkbox, references, row) {
 
 function clearHighlightedFootprints() {
   if (currentHighlightedRowId) {
-    document.getElementById(currentHighlightedRowId).classList.remove("highlighted");
+    var row = document.getElementById(currentHighlightedRowId);
+    if (row) {
+      row.classList.remove("highlighted");
+    }
     currentHighlightedRowId = null;
-    highlightedFootprints = [];
-    highlightedNet = null;
   }
+  highlightedFootprints = [];
+  highlightedNet = null;
+  hoveredNet = null;
 }
 
 function createRowHighlightHandler(rowid, refs, net) {
@@ -218,6 +225,7 @@ function createRowHighlightHandler(rowid, refs, net) {
       }
       document.getElementById(currentHighlightedRowId).classList.remove("highlighted");
     }
+    hoveredNet = null;
     document.getElementById(rowid).classList.add("highlighted");
     currentHighlightedRowId = rowid;
     highlightedFootprints = refs ? refs.map(r => r[1]) : [];
@@ -611,6 +619,14 @@ function populateBomBody() {
     bom.appendChild(tr);
     var handler = createRowHighlightHandler(tr.id, references, netname);
     tr.onmousemove = handler;
+    // Leaving the row cancels the highlight it put on the PCB. Capture the
+    // row id through `this` because `tr` is function-scoped in this loop.
+    tr.onmouseleave = function() {
+      if (currentHighlightedRowId === this.id) {
+        clearHighlightedFootprints();
+        drawHighlights();
+      }
+    };
     highlightHandlers.push({
       id: tr.id,
       handler: handler,
@@ -701,6 +717,37 @@ function netClicked(net) {
   } else {
     clearHighlightedFootprints();
     highlightedNet = net;
+    drawHighlights();
+  }
+}
+
+// Transient net highlighting while the pointer rests on a track, pad or via.
+// `hoveredNet` remembers which net the pointer is responsible for so leaving
+// the copper (or the canvas) clears only that hover highlight, without
+// disturbing a footprint chosen from the BOM or with the keyboard.
+function setHoveredNet(net) {
+  if (net === null || net === undefined || net === "") {
+    clearPointerHighlight();
+    return;
+  }
+  if (net === hoveredNet) {
+    return;
+  }
+  clearHighlightedFootprints();
+  hoveredNet = net;
+  highlightedNet = net;
+  drawHighlights();
+}
+
+// Called when the pointer is no longer over a net or has left the canvas.
+function clearPointerHighlight() {
+  if (hoveredNet === null && highlightedNet === null && highlightedFootprints.length === 0) {
+    return;
+  }
+  hoveredNet = null;
+  if (currentHighlightedRowId === null) {
+    highlightedFootprints = [];
+    highlightedNet = null;
     drawHighlights();
   }
 }

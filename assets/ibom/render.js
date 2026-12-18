@@ -437,7 +437,7 @@ function drawZones(canvas, layer, color, highlight) {
       zone.path2d = getPolygonsPath(zone);
     }
     if (highlight && highlightedNet != zone.net) continue;
-    ctx.fill(zone.path2d);
+    ctx.fill(zone.path2d, zone.fillrule || "nonzero");
     if (zone.width > 0) {
       ctx.lineWidth = zone.width;
       ctx.stroke(zone.path2d);
@@ -460,13 +460,15 @@ function clearCanvas(canvas, color = null) {
 
 function drawNets(canvas, layer, highlight) {
   var style = getComputedStyle(topmostdiv);
-  if (settings.renderTracks) {
-    var trackColor = style.getPropertyValue(highlight ? '--track-color-highlight' : '--track-color');
-    drawTracks(canvas, layer, trackColor, highlight);
-  }
+  // Copper pours go underneath the traces and pads, as they do on a real
+  // board; otherwise an opaque zone would hide every trace of its layer.
   if (settings.renderZones) {
     var zoneColor = style.getPropertyValue(highlight ? '--zone-color-highlight' : '--zone-color');
     drawZones(canvas, layer, zoneColor, highlight);
+  }
+  if (settings.renderTracks) {
+    var trackColor = style.getPropertyValue(highlight ? '--track-color-highlight' : '--track-color');
+    drawTracks(canvas, layer, trackColor, highlight);
   }
   if (highlight && settings.renderPads) {
     var padColor = style.getPropertyValue('--pad-color-highlight');
@@ -682,10 +684,15 @@ function pointWithinPad(x, y, pad) {
   return emptyContext2d.isPointInPath(getCachedPadPath(pad), ...v);
 }
 
-function netHitScan(layer, x, y) {
-  // Check track segments
+function netHitScan(layer, x, y, tolerance) {
+  tolerance = tolerance || 0;
+  var hasNet = function(item) {
+    return item.net !== null && item.net !== undefined && item.net !== "";
+  };
+  // Check track segments directly under the pointer first.
   if (settings.renderTracks && pcbdata.tracks) {
     for(var track of pcbdata.tracks[layer]) {
+      if (!hasNet(track)) continue;
       if (pointWithinDistanceToSegment(x, y, ...track.start, ...track.end, track.width / 2)) {
         return track.net;
       }
@@ -695,9 +702,22 @@ function netHitScan(layer, x, y) {
   if (settings.renderPads) {
     for (var footprint of pcbdata.footprints) {
       for(var pad of footprint.pads) {
+        if (!hasNet(pad)) continue;
         if (pad.layers.includes(layer) && pointWithinPad(x, y, pad)) {
           return pad.net;
         }
+      }
+    }
+  }
+  // Hovering is easier with a few pixels of slack around thin tracks: try
+  // the tolerant pass only when nothing lies directly under the pointer, so
+  // the slack can never steal a hit from the copper actually under the mouse.
+  if (tolerance > 0 && settings.renderTracks && pcbdata.tracks) {
+    for(var track of pcbdata.tracks[layer]) {
+      if (!hasNet(track)) continue;
+      if (pointWithinDistanceToSegment(x, y, ...track.start, ...track.end,
+          Math.max(track.width / 2, tolerance))) {
+        return track.net;
       }
     }
   }
@@ -737,6 +757,10 @@ function handlePointerDown(e, layerdict) {
     e.offsetY = e.pageY - e.currentTarget.offsetTop;
   }
 
+  // A drag pans the board, so the transient hover highlight no longer
+  // matches the copper under the pointer.
+  clearPointerHighlight();
+
   layerdict.pointerStates[e.pointerId] = {
     distanceTravelled: 0,
     lastX: e.offsetX,
@@ -745,13 +769,7 @@ function handlePointerDown(e, layerdict) {
   };
 }
 
-function handleMouseClick(e, layerdict) {
-  if (!e.hasOwnProperty("offsetX")) {
-    // The polyfill doesn't set this properly
-    e.offsetX = e.pageX - e.currentTarget.offsetLeft;
-    e.offsetY = e.pageY - e.currentTarget.offsetTop;
-  }
-
+function eventBoardCoordinates(e, layerdict) {
   var x = e.offsetX;
   var y = e.offsetY;
   var t = layerdict.transform;
@@ -761,9 +779,28 @@ function handleMouseClick(e, layerdict) {
     x = (devicePixelRatio * x / t.zoom - t.panx - t.x) / t.s;
   }
   y = (devicePixelRatio * y / t.zoom - t.y - t.pany) / t.s;
-  var v = rotateVector([x, y], -settings.boardRotation);
+  return rotateVector([x, y], -settings.boardRotation);
+}
+
+// A couple of screen pixels of slack makes thin tracks easy to hover without
+// changing the exact copper hit test.
+var HOVER_TOLERANCE_PX = 3;
+
+function pointerTolerance(layerdict) {
+  var t = layerdict.transform;
+  return HOVER_TOLERANCE_PX * devicePixelRatio / (Math.abs(t.s) * t.zoom);
+}
+
+function handleMouseClick(e, layerdict) {
+  if (!e.hasOwnProperty("offsetX")) {
+    // The polyfill doesn't set this properly
+    e.offsetX = e.pageX - e.currentTarget.offsetLeft;
+    e.offsetY = e.pageY - e.currentTarget.offsetTop;
+  }
+
+  var v = eventBoardCoordinates(e, layerdict);
   if ("nets" in pcbdata) {
-    var net = netHitScan(layerdict.layer, ...v);
+    var net = netHitScan(layerdict.layer, ...v, pointerTolerance(layerdict));
     if (net !== highlightedNet) {
       netClicked(net);
     }
@@ -776,9 +813,37 @@ function handleMouseClick(e, layerdict) {
   }
 }
 
+function handleHoverMove(e, layerdict) {
+  if (e.pointerType === "touch") {
+    return;
+  }
+  // Do not chase the pointer while it is panning with a button held down.
+  if (Object.keys(layerdict.pointerStates).length > 0) {
+    return;
+  }
+  if (!("nets" in pcbdata)) {
+    return;
+  }
+  if (!e.hasOwnProperty("offsetX")) {
+    e.offsetX = e.pageX - e.currentTarget.offsetLeft;
+    e.offsetY = e.pageY - e.currentTarget.offsetTop;
+  }
+  var v = eventBoardCoordinates(e, layerdict);
+  var net = netHitScan(layerdict.layer, ...v, pointerTolerance(layerdict));
+  setHoveredNet(net);
+}
+
 function handlePointerLeave(e, layerdict) {
   e.preventDefault();
   e.stopPropagation();
+
+  // pointerout also fires while moving between the stacked canvases inside
+  // one board view; only clear the hover when the pointer really leaves it.
+  var leftCanvas = e.type === "pointerleave" || e.type === "pointercancel" ||
+    (e.type === "pointerout" && !(e.relatedTarget && e.currentTarget.contains(e.relatedTarget)));
+  if (leftCanvas) {
+    clearPointerHighlight();
+  }
 
   if (!settings.redrawOnDrag) {
     redrawCanvas(layerdict);
@@ -911,6 +976,7 @@ function handleMouseWheel(e, layerdict) {
   var zoomd = (1 - m) / t.zoom;
   t.panx += devicePixelRatio * e.offsetX * zoomd;
   t.pany += devicePixelRatio * e.offsetY * zoomd;
+  clearPointerHighlight();
   redrawCanvas(layerdict);
 }
 
@@ -920,6 +986,7 @@ function addMouseHandlers(div, layerdict) {
   });
   div.addEventListener("pointermove", function(e) {
     handlePointerMove(e, layerdict);
+    handleHoverMove(e, layerdict);
   });
   div.addEventListener("pointerup", function(e) {
     handlePointerUp(e, layerdict);

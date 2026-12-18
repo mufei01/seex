@@ -99,6 +99,8 @@ struct PcbComponent {
 struct PcbPad {
     name: String,
     layer: u8,
+    /// Altium net index into the `Nets6` list; `NONE` means unconnected.
+    net: u16,
     component: u16,
     x_mm: f64,
     y_mm: f64,
@@ -134,6 +136,31 @@ struct PcbFill {
     rotation: f64,
 }
 
+/// A polygon pour definition from `Polygons6`. Its `NET` is what gives the
+/// flooded copper pieces in `Regions6` (whose own net field is normally
+/// unconnected) their net name.
+#[derive(Debug, Clone)]
+struct PcbPolygon {
+    net: u16,
+    layer: Option<u8>,
+}
+
+/// A flooded copper region from `Regions6`: the actual copper left after a
+/// polygon pour is repoured. Coordinates are already in the viewer's screen
+/// space (Y grows downwards, millimetres).
+#[derive(Debug, Clone)]
+struct PcbRegion {
+    layer: u8,
+    net: u16,
+    polygon: u16,
+    component: u16,
+    kind: i32,
+    is_cutout: bool,
+    is_keepout: bool,
+    outline: Vec<[f64; 2]>,
+    holes: Vec<Vec<[f64; 2]>>,
+}
+
 #[derive(Debug, Clone)]
 struct PcbArc {
     layer: u8,
@@ -158,6 +185,10 @@ struct ParsedBoard {
     tracks: Vec<PcbTrack>,
     arcs: Vec<PcbArc>,
     fills: Vec<PcbFill>,
+    polygons: Vec<PcbPolygon>,
+    regions: Vec<PcbRegion>,
+    /// Net names in Altium net-index order (`Nets6`).
+    nets: Vec<String>,
     /// Board-shape vertices from `Board6` (VX0/VY0 ...), already in mm.
     outline: Vec<OutlineVertex>,
 }
@@ -530,6 +561,26 @@ fn parse_components(buf: &[u8]) -> Vec<PcbComponent> {
         .collect()
 }
 
+/// `Nets6` is a sequence of property records whose `NAME` values are the net
+/// names. A track, pad, via or fill stores the zero-based index into this
+/// list, so the order has to be preserved. Unnamed nets get a stable display
+/// name instead of an empty string, which would otherwise make them all look
+/// like the same net while highlighting.
+fn parse_nets(buf: &[u8]) -> Vec<String> {
+    property_records(buf)
+        .into_iter()
+        .enumerate()
+        .map(|(index, map)| {
+            let name = prop(&map, "NAME");
+            if name.is_empty() {
+                format!("Net{}", index + 1)
+            } else {
+                name
+            }
+        })
+        .collect()
+}
+
 fn parse_pads(buf: &[u8]) -> Vec<PcbPad> {
     let mut records = Records::new(buf);
     let mut pads = Vec::new();
@@ -562,6 +613,7 @@ fn parse_pads(buf: &[u8]) -> Vec<PcbPad> {
         pads.push(PcbPad {
             name,
             layer,
+            net: u16_at(geometry, 3),
             component: u16_at(geometry, 7),
             x_mm: coordinate(geometry, 13),
             y_mm: coordinate(geometry, 17),
@@ -656,6 +708,169 @@ fn parse_fills(buf: &[u8]) -> Vec<PcbFill> {
     fills
 }
 
+fn layer_id_from_name(name: &str) -> Option<u8> {
+    let normalized: String = name
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '_')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    match normalized.as_str() {
+        "TOP" | "TOPLAYER" | "TOPCOPPER" => Some(LAYER_TOP),
+        "BOTTOM" | "BOTTOMLAYER" | "BOTTOMCOPPER" => Some(LAYER_BOTTOM),
+        _ => None,
+    }
+}
+
+fn prop_bool(map: &HashMap<String, String>, key: &str) -> bool {
+    matches!(
+        prop(map, key).to_ascii_lowercase().as_str(),
+        "true" | "t" | "1" | "yes"
+    )
+}
+
+fn net_index_from_prop(map: &HashMap<String, String>, key: &str) -> u16 {
+    prop(map, key)
+        .parse::<i64>()
+        .ok()
+        .and_then(|value| u16::try_from(value).ok())
+        .unwrap_or(NONE)
+}
+
+/// `Polygons6` holds one property record per polygon pour. The zero-based
+/// record index is the polygon id referenced by `Regions6`; the net of the
+/// pour is stored here rather than on the region itself.
+fn parse_polygons(buf: &[u8]) -> Vec<PcbPolygon> {
+    property_records(buf)
+        .into_iter()
+        .map(|map| PcbPolygon {
+            net: net_index_from_prop(&map, "NET"),
+            layer: layer_id_from_name(&prop(&map, "LAYER")),
+        })
+        .collect()
+}
+
+/// Reads the flooded copper regions from `Regions6`. Each region is a
+/// marker byte, a length-prefixed subrecord with a fixed header and property
+/// list, then double-precision outline vertices and hole contours. These are
+/// the actual copper pours rendered on the board (holes included, for pad
+/// clearance and thermal reliefs).
+fn parse_regions(buf: &[u8]) -> Vec<PcbRegion> {
+    let mut records = Records::new(buf);
+    let mut regions = Vec::new();
+    while let Some(marker) = records.next_marker() {
+        if marker != 11 {
+            break;
+        }
+        let Some(payload) = records.next_subrecord() else {
+            break;
+        };
+        if payload.len() < 22 {
+            continue;
+        }
+        let layer_v6 = payload[0];
+        let is_keepout = payload[2] == 2;
+        let net = u16_at(payload, 3);
+        let polygon = u16_at(payload, 5);
+        let component = u16_at(payload, 7);
+        let hole_count = u16_at(payload, 14) as usize;
+        let prop_len = (u32::from_le_bytes([payload[18], payload[19], payload[20], payload[21]])
+            & 0x00FF_FFFF) as usize;
+        let Some(prop_end) = 22usize.checked_add(prop_len) else {
+            continue;
+        };
+        if prop_end > payload.len() {
+            continue;
+        }
+        let props = parse_properties(&payload[22..prop_end]);
+        let kind = prop(&props, "KIND").parse::<i32>().unwrap_or(0);
+        let is_cutout = prop_bool(&props, "ISBOARDCUTOUT");
+        let layer = if layer_v6 == LAYER_TOP || layer_v6 == LAYER_BOTTOM {
+            layer_v6
+        } else {
+            layer_id_from_name(&prop(&props, "V7_LAYER")).unwrap_or(layer_v6)
+        };
+        let mut pos = prop_end;
+        let Some(vertex_count) = read_u32(payload, pos) else {
+            continue;
+        };
+        pos += 4;
+        // Every vertex occupies sixteen bytes; refuse counts that cannot fit
+        // instead of iterating over a malformed length.
+        if vertex_count as usize > payload.len() / 16 {
+            continue;
+        }
+        let mut outline = Vec::with_capacity(vertex_count as usize);
+        let mut valid = true;
+        for _ in 0..vertex_count {
+            if let Some(point) = read_region_point(payload, &mut pos) {
+                outline.push(point);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let mut holes = Vec::with_capacity(hole_count);
+        for _ in 0..hole_count {
+            let Some(count) = read_u32(payload, pos) else {
+                valid = false;
+                break;
+            };
+            pos += 4;
+            if count as usize > payload.len() / 16 {
+                valid = false;
+                break;
+            }
+            let mut hole = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                if let Some(point) = read_region_point(payload, &mut pos) {
+                    hole.push(point);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                break;
+            }
+            holes.push(hole);
+        }
+        if !valid {
+            continue;
+        }
+        regions.push(PcbRegion {
+            layer,
+            net,
+            polygon,
+            component,
+            kind,
+            is_cutout,
+            is_keepout,
+            outline,
+            holes,
+        });
+    }
+    regions
+}
+
+fn read_u32(slice: &[u8], offset: usize) -> Option<u32> {
+    let bytes = slice.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_region_point(slice: &[u8], pos: &mut usize) -> Option<[f64; 2]> {
+    let bytes = slice.get(*pos..pos.checked_add(16)?)?;
+    let x = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let y = f64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    *pos += 16;
+    // Region vertices are stored as doubles in Altium's internal units
+    // (1 unit = 2.54 nm), with the Y axis pointing up. Convert to screen
+    // millimetres the same way tracks and pads are converted.
+    Some([x * MM_PER_UNIT, -y * MM_PER_UNIT])
+}
+
 /// Vias are exposed as small multi-layer circular pads in the free-pad
 /// footprint, which makes them visible on both board views without needing a
 /// separate via renderer. Only through vias spanning top to bottom are kept.
@@ -680,6 +895,7 @@ fn parse_vias(buf: &[u8]) -> Vec<PcbPad> {
         vias.push(PcbPad {
             name: String::new(),
             layer: LAYER_MULTI,
+            net: u16_at(payload, 3),
             component: NONE,
             x_mm: coordinate(payload, 13),
             y_mm: coordinate(payload, 17),
@@ -733,12 +949,24 @@ fn parse_pcbdoc_bytes(bytes: &[u8]) -> Result<ParsedBoard, String> {
     let tracks = read_section_data(&mut compound, "Tracks").unwrap_or_default();
     let arcs = read_section_data(&mut compound, "Arcs").unwrap_or_default();
     let fills = read_section_data(&mut compound, "Fills").unwrap_or_default();
+    let polygons = read_section_data(&mut compound, "Polygons")
+        .map(|data| parse_polygons(&data))
+        .unwrap_or_default();
+    let regions = read_section_data(&mut compound, "Regions")
+        .map(|data| parse_regions(&data))
+        .unwrap_or_default();
+    let nets = read_section_data(&mut compound, "Nets")
+        .map(|data| parse_nets(&data))
+        .unwrap_or_default();
     Ok(ParsedBoard {
         components: parse_components(&components),
         pads,
         tracks: parse_tracks(&tracks),
         arcs: parse_arcs(&arcs),
         fills: parse_fills(&fills),
+        polygons,
+        regions,
+        nets,
         outline: parse_board_outline(&board),
     })
 }
@@ -777,7 +1005,7 @@ fn pad_shape(code: u8, width: f64, height: f64) -> (&'static str, Option<f64>) {
     }
 }
 
-fn pad_json(pad: &PcbPad) -> Option<Value> {
+fn pad_json(pad: &PcbPad, net: Option<&str>) -> Option<Value> {
     let (pad_type, layers, width, height, shape_code) = match pad.layer {
         LAYER_TOP => ("smd", vec!["F"], pad.top_x, pad.top_y, pad.top_shape),
         LAYER_BOTTOM => (
@@ -801,6 +1029,9 @@ fn pad_json(pad: &PcbPad) -> Option<Value> {
     object.insert("angle".into(), json!(round3(-pad.rotation)));
     object.insert("size".into(), json!([round3(width), round3(height)]));
     object.insert("layers".into(), json!(layers));
+    if let Some(net) = net {
+        object.insert("net".into(), json!(net));
+    }
     if let Some(radius) = radius {
         object.insert("radius".into(), json!(round3(radius)));
         if shape == "chamfrect" {
@@ -934,7 +1165,46 @@ struct BomGroup {
     refs: Vec<(String, usize)>,
 }
 
+/// The net name for an Altium net index, or `None` for the unconnected net
+/// (`NONE`) and indices without a `Nets6` entry.
+fn net_name(nets: &[String], id: u16) -> Option<&str> {
+    if id == NONE {
+        return None;
+    }
+    nets.get(id as usize)
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+/// Builds the viewer's net-name list. `Nets6` is authoritative; if a copper
+/// primitive references an index past the list (or the stream is missing),
+/// pad the list with stable synthetic names so those primitives can still be
+/// highlighted together instead of silently becoming unconnected.
+fn resolved_net_names(board: &ParsedBoard) -> Vec<String> {
+    let mut nets = board.nets.clone();
+    for id in board
+        .tracks
+        .iter()
+        .map(|track| track.net)
+        .chain(board.pads.iter().map(|pad| pad.net))
+        .chain(board.fills.iter().map(|fill| fill.net))
+        .chain(board.polygons.iter().map(|polygon| polygon.net))
+        .chain(board.regions.iter().map(|region| region.net))
+    {
+        if id != NONE && id as usize >= nets.len() {
+            nets.resize(id as usize + 1, String::new());
+        }
+    }
+    for (index, name) in nets.iter_mut().enumerate() {
+        if name.trim().is_empty() {
+            *name = format!("Net{}", index + 1);
+        }
+    }
+    nets
+}
+
 fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
+    let nets = resolved_net_names(board);
     let mut pads_by_component: HashMap<u16, Vec<&PcbPad>> = HashMap::new();
     let mut free_pads = Vec::new();
     for pad in &board.pads {
@@ -960,7 +1230,10 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
             .get(&component_index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let pad_values: Vec<Value> = pads.iter().filter_map(|pad| pad_json(pad)).collect();
+        let pad_values: Vec<Value> = pads
+            .iter()
+            .filter_map(|pad| pad_json(pad, net_name(&nets, pad.net)))
+            .collect();
         let bounds = pad_bounds(pads).unwrap_or_else(|| {
             let cx = component.x_mm;
             let cy = -component.y_mm;
@@ -1011,7 +1284,10 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
     }
 
     if !free_pads.is_empty() {
-        let values: Vec<Value> = free_pads.iter().filter_map(|pad| pad_json(pad)).collect();
+        let values: Vec<Value> = free_pads
+            .iter()
+            .filter_map(|pad| pad_json(pad, net_name(&nets, pad.net)))
+            .collect();
         if !values.is_empty() {
             let bounds = pad_bounds(&free_pads).unwrap_or((0.0, 0.0, 0.0, 0.0));
             skipped.push(footprints.len());
@@ -1158,12 +1434,13 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         if track.polygon != NONE {
             continue;
         }
+        let net = net_name(&nets, track.net);
         let item = json!({
             "type": "segment",
             "start": screen(track.start[0], track.start[1]),
             "end": screen(track.end[0], track.end[1]),
             "width": round3(track.width.max(0.05)),
-            "net": track.net,
+            "net": net,
             "layer": track.layer
         });
         if track.layer == LAYER_TOP {
@@ -1176,17 +1453,18 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
     let mut zones_back = Vec::new();
     for fill in &board.fills {
         let svgpath = fill_svgpath(fill);
+        let net = net_name(&nets, fill.net);
         match fill.layer {
             LAYER_TOP => zones_front.push(json!({
                 "type": "polygon",
                 "svgpath": svgpath,
-                "net": fill.net,
+                "net": net,
                 "layer": fill.layer
             })),
             LAYER_BOTTOM => zones_back.push(json!({
                 "type": "polygon",
                 "svgpath": svgpath,
-                "net": fill.net,
+                "net": net,
                 "layer": fill.layer
             })),
             LAYER_TOP_OVERLAY => silkscreen_front.push(json!({
@@ -1200,6 +1478,65 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
                 "layer": fill.layer
             })),
             _ => {}
+        }
+    }
+    // Flooded polygon pours live in `Regions6`. Each region references a
+    // `Polygons6` entry for its net; the region itself usually stores the
+    // unconnected net. Emit them as zones so both sides show their actual
+    // copper pour, holes included, and the highlight pass can light the pour
+    // along with the tracks of the same net.
+    for region in &board.regions {
+        if region.kind != 0
+            || region.is_cutout
+            || region.is_keepout
+            || region.component != NONE
+            || region.outline.len() < 3
+        {
+            continue;
+        }
+        let polygon = if region.polygon != NONE {
+            match board.polygons.get(region.polygon as usize) {
+                Some(polygon) => Some(polygon),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let layer = if region.layer == LAYER_TOP || region.layer == LAYER_BOTTOM {
+            region.layer
+        } else if let Some(layer) = polygon.and_then(|polygon| polygon.layer) {
+            layer
+        } else {
+            continue;
+        };
+        let net_id = polygon
+            .map(|polygon| polygon.net)
+            .filter(|net| *net != NONE)
+            .unwrap_or(region.net);
+        let mut polygons = Vec::with_capacity(1 + region.holes.len());
+        let point_list = |points: &[[f64; 2]]| -> Vec<Value> {
+            points
+                .iter()
+                .map(|point| json!([round3(point[0]), round3(point[1])]))
+                .collect()
+        };
+        polygons.push(Value::Array(point_list(&region.outline)));
+        for hole in &region.holes {
+            if hole.len() >= 3 {
+                polygons.push(Value::Array(point_list(hole)));
+            }
+        }
+        let zone = json!({
+            "type": "polygon",
+            "polygons": polygons,
+            "fillrule": "evenodd",
+            "net": net_name(&nets, net_id),
+            "layer": layer
+        });
+        if layer == LAYER_TOP {
+            zones_front.push(zone);
+        } else {
+            zones_back.push(zone);
         }
     }
 
@@ -1217,6 +1554,7 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         "fabrication": {"F": [], "B": []},
         "tracks": {"F": copper_tracks_front, "B": copper_tracks_back},
         "zones": {"F": zones_front, "B": zones_back},
+        "nets": nets,
         // No text primitives are emitted, but the viewer expects the key.
         "font_data": {" ": {"w": 1.0, "l": []}},
         "bom": {
@@ -1384,6 +1722,256 @@ mod tests {
         assert!((track.start[0] - 2.54).abs() < 1e-9);
         assert!((track.start[1] - 5.08).abs() < 1e-9);
         assert!((track.width - 0.254).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_net_names_from_the_nets6_property_records() {
+        let mut stream = property_block("|NAME=GND|");
+        stream.extend(property_block("|NAME=+3V3|"));
+        stream.extend(property_block("|NAME=|"));
+        assert_eq!(
+            parse_nets(&stream),
+            vec!["GND".to_string(), "+3V3".to_string(), "Net3".to_string()]
+        );
+        assert!(parse_nets(&[]).is_empty());
+    }
+
+    #[test]
+    fn reads_the_net_index_from_pad_and_via_records() {
+        // A minimal Pads6 record: marker, name, three empty subrecords, the
+        // geometry subrecord (net at offset 3) and an empty shape subrecord.
+        let mut stream = vec![2u8];
+        let mut name = vec![1u8];
+        name.extend_from_slice(b"1");
+        stream.extend((name.len() as u32).to_le_bytes());
+        stream.extend(name);
+        for _ in 0..3 {
+            stream.extend(0u32.to_le_bytes());
+        }
+        let mut geometry = vec![0u8; 64];
+        geometry[0] = LAYER_TOP;
+        geometry[3..5].copy_from_slice(&7u16.to_le_bytes());
+        geometry[7..9].copy_from_slice(&0u16.to_le_bytes());
+        geometry[21..25].copy_from_slice(&1_000_000i32.to_le_bytes());
+        geometry[25..29].copy_from_slice(&1_000_000i32.to_le_bytes());
+        geometry[49] = 1;
+        geometry[51] = 1;
+        stream.extend((geometry.len() as u32).to_le_bytes());
+        stream.extend(geometry);
+        stream.extend(0u32.to_le_bytes());
+
+        let pads = parse_pads(&stream);
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].net, 7);
+        assert_eq!(pad_json(&pads[0], Some("VCC")).unwrap()["net"], "VCC");
+        assert!(pad_json(&pads[0], None).unwrap().get("net").is_none());
+
+        let mut via_payload = vec![0u8; 31];
+        via_payload[3..5].copy_from_slice(&7u16.to_le_bytes());
+        via_payload[13..17].copy_from_slice(&1_000_000i32.to_le_bytes());
+        via_payload[17..21].copy_from_slice(&2_000_000i32.to_le_bytes());
+        via_payload[21..25].copy_from_slice(&800_000i32.to_le_bytes());
+        via_payload[25..29].copy_from_slice(&400_000i32.to_le_bytes());
+        via_payload[29] = LAYER_TOP;
+        via_payload[30] = LAYER_BOTTOM;
+        let mut vias = vec![3u8];
+        vias.extend((via_payload.len() as u32).to_le_bytes());
+        vias.extend(via_payload);
+        let vias = parse_vias(&vias);
+        assert_eq!(vias.len(), 1);
+        assert_eq!(vias[0].net, 7);
+    }
+
+    #[test]
+    fn emits_net_names_for_tracks_zones_and_pads_so_the_viewer_can_highlight_them() {
+        let board = ParsedBoard {
+            nets: vec!["GND".to_string(), "+3V3".to_string()],
+            tracks: vec![
+                PcbTrack {
+                    layer: LAYER_TOP,
+                    net: 1,
+                    component: NONE,
+                    polygon: NONE,
+                    start: [0.0, 0.0],
+                    end: [2.54, 0.0],
+                    width: 0.254,
+                },
+                PcbTrack {
+                    // The same net routed on the back must carry the same net
+                    // name, so the viewer can highlight both layers together.
+                    layer: LAYER_BOTTOM,
+                    net: 1,
+                    component: NONE,
+                    polygon: NONE,
+                    start: [0.0, 1.0],
+                    end: [2.54, 1.0],
+                    width: 0.254,
+                },
+            ],
+            fills: vec![PcbFill {
+                layer: LAYER_BOTTOM,
+                net: 0,
+                x1_mm: 0.0,
+                y1_mm: 0.0,
+                x2_mm: 2.54,
+                y2_mm: 2.54,
+                rotation: 0.0,
+            }],
+            pads: vec![PcbPad {
+                name: "1".to_string(),
+                layer: LAYER_TOP,
+                net: 0,
+                component: NONE,
+                x_mm: 0.0,
+                y_mm: 0.0,
+                top_x: 1.0,
+                top_y: 1.0,
+                bottom_x: 1.0,
+                bottom_y: 1.0,
+                hole: 0.0,
+                top_shape: 1,
+                bottom_shape: 1,
+                rotation: 0.0,
+            }],
+            ..Default::default()
+        };
+        let (data, _, _) = build_pcbdata(&board, "nets");
+        assert_eq!(data["nets"], json!(["GND", "+3V3"]));
+        assert_eq!(data["tracks"]["F"][0]["net"], "+3V3");
+        assert_eq!(data["tracks"]["B"][0]["net"], data["tracks"]["F"][0]["net"]);
+        assert_eq!(data["zones"]["B"][0]["net"], "GND");
+        assert_eq!(data["footprints"][0]["pads"][0]["net"], "GND");
+
+        // A copper net index missing from Nets6 still gets a stable name, and
+        // the unconnected net never matches a named net.
+        let board = ParsedBoard {
+            tracks: vec![
+                PcbTrack {
+                    layer: LAYER_TOP,
+                    net: 2,
+                    component: NONE,
+                    polygon: NONE,
+                    start: [0.0, 0.0],
+                    end: [1.0, 0.0],
+                    width: 0.2,
+                },
+                PcbTrack {
+                    layer: LAYER_TOP,
+                    net: NONE,
+                    component: NONE,
+                    polygon: NONE,
+                    start: [0.0, 1.0],
+                    end: [1.0, 1.0],
+                    width: 0.2,
+                },
+            ],
+            ..Default::default()
+        };
+        let (data, _, _) = build_pcbdata(&board, "fallback");
+        assert_eq!(data["nets"], json!(["Net1", "Net2", "Net3"]));
+        assert_eq!(data["tracks"]["F"][0]["net"], "Net3");
+        assert!(data["tracks"]["F"][1]["net"].is_null());
+        assert_eq!(resolved_net_names(&ParsedBoard::default()).len(), 0);
+    }
+
+    fn region_block(
+        layer: u8,
+        net: u16,
+        polygon: u16,
+        component: u16,
+        holes: &[Vec<(f64, f64)>],
+        vertices: &[(f64, f64)],
+        properties: &str,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(layer);
+        payload.extend([0u8, 0u8]);
+        payload.extend(net.to_le_bytes());
+        payload.extend(polygon.to_le_bytes());
+        payload.extend(component.to_le_bytes());
+        payload.extend([0u8; 5]);
+        payload.extend((holes.len() as u16).to_le_bytes());
+        payload.extend([0u8; 2]);
+        payload.extend(property_block(properties));
+        payload.extend((vertices.len() as u32).to_le_bytes());
+        for (x, y) in vertices {
+            payload.extend(x.to_le_bytes());
+            payload.extend(y.to_le_bytes());
+        }
+        for hole in holes {
+            payload.extend((hole.len() as u32).to_le_bytes());
+            for (x, y) in hole {
+                payload.extend(x.to_le_bytes());
+                payload.extend(y.to_le_bytes());
+            }
+        }
+        let mut stream = vec![11u8];
+        stream.extend((payload.len() as u32).to_le_bytes());
+        stream.extend(payload);
+        stream
+    }
+
+    #[test]
+    fn parses_polygon_pours_and_their_flooded_regions() {
+        let mut polygons = property_block("|LAYER=TOP|NET=1|");
+        polygons.extend(property_block("|LAYER=BOTTOM|NET=0|"));
+        let polygons = parse_polygons(&polygons);
+        assert_eq!(polygons.len(), 2);
+        assert_eq!(polygons[0].net, 1);
+        assert_eq!(polygons[0].layer, Some(LAYER_TOP));
+        assert_eq!(polygons[1].net, 0);
+        assert_eq!(polygons[1].layer, Some(LAYER_BOTTOM));
+
+        let outline = [
+            (10_000_000.0, 20_000_000.0),
+            (20_000_000.0, 20_000_000.0),
+            (20_000_000.0, 30_000_000.0),
+            (10_000_000.0, 30_000_000.0),
+        ];
+        let hole = [
+            (12_000_000.0, 22_000_000.0),
+            (16_000_000.0, 22_000_000.0),
+            (16_000_000.0, 26_000_000.0),
+        ];
+        let stream = region_block(
+            LAYER_TOP,
+            NONE,
+            0,
+            NONE,
+            &[hole.to_vec()],
+            &outline,
+            "|KIND=0|V7_LAYER=TOP|",
+        );
+        let regions = parse_regions(&stream);
+        assert_eq!(regions.len(), 1);
+        let region = &regions[0];
+        assert_eq!(region.layer, LAYER_TOP);
+        assert_eq!(region.polygon, 0);
+        assert_eq!(region.kind, 0);
+        assert_eq!(region.outline.len(), 4);
+        assert!((region.outline[0][0] - 25.4).abs() < 1e-9);
+        assert!((region.outline[0][1] + 50.8).abs() < 1e-9);
+        assert!((region.outline[2][0] - 50.8).abs() < 1e-9);
+        assert!((region.outline[2][1] + 76.2).abs() < 1e-9);
+        assert_eq!(region.holes.len(), 1);
+        assert_eq!(region.holes[0].len(), 3);
+        assert!((region.holes[0][0][0] - 30.48).abs() < 1e-9);
+        assert!((region.holes[0][0][1] + 55.88).abs() < 1e-9);
+
+        let board = ParsedBoard {
+            nets: vec!["GND".to_string(), "+3V3".to_string()],
+            polygons,
+            regions,
+            ..Default::default()
+        };
+        let (data, _, _) = build_pcbdata(&board, "pour");
+        let zones = data["zones"]["F"].as_array().unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0]["net"], "+3V3");
+        assert_eq!(zones[0]["fillrule"], "evenodd");
+        assert_eq!(zones[0]["polygons"].as_array().unwrap().len(), 2);
+        assert_eq!(zones[0]["polygons"][0].as_array().unwrap().len(), 4);
+        assert_eq!(zones[0]["polygons"][1].as_array().unwrap().len(), 3);
     }
 
     #[test]
