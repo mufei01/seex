@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::*;
 use gpui_component::scroll::ScrollableElement;
 
-use crate::bom_export::{self, BomExportRequest};
+use crate::bom_export::{self, BomArtifactState, BomExportRequest};
 use crate::ui::app::{FileDialogKind, InputSlot, SeexUi};
 use crate::ui::locale::{self, Lang};
 use crate::ui::{components, theme};
@@ -68,14 +68,50 @@ fn guide_cell(
     }
 }
 
+fn artifact_status_chip(label: &'static str, state: BomArtifactState) -> Div {
+    let state_text = match state {
+        BomArtifactState::Checking => locale::t("Checking", "检测中"),
+        BomArtifactState::Pending => locale::t("Pending", "待导出"),
+        BomArtifactState::Exported => locale::t("Exported", "已导出"),
+        BomArtifactState::Present => locale::t("Present", "存在"),
+        BomArtifactState::Missing => locale::t("Missing", "缺失"),
+        BomArtifactState::Failed => locale::t("Failed", "失败"),
+    };
+    let color = match state {
+        BomArtifactState::Checking | BomArtifactState::Pending => theme::muted(),
+        BomArtifactState::Exported | BomArtifactState::Present => theme::success(),
+        BomArtifactState::Missing | BomArtifactState::Failed => theme::danger(),
+    };
+    div()
+        .flex()
+        .items_center()
+        .px(px(5.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(theme::chip_bg(color))
+        .border(px(1.0))
+        .border_color(theme::border())
+        .whitespace_nowrap()
+        .text_size(px(12.0))
+        .text_color(color)
+        .child(format!("{label} {state_text}"))
+}
+
 impl SeexUi {
     /// Reads the workbook named in the BOM Excel box. Paths and rows are kept
     /// after a failed read so the user can correct the file and refresh again.
     pub(crate) fn reload_bom_rows(&mut self, cx: &mut Context<Self>) {
-        let path = self
+        let (path, mut output_path, target, parallel) = self
             .state
             .lock()
-            .map(|state| state.bom_excel_path.trim().to_string())
+            .map(|state| {
+                (
+                    state.bom_excel_path.trim().to_string(),
+                    state.bom_output_path.trim().to_string(),
+                    state.bom_target.clone(),
+                    state.export_parallel,
+                )
+            })
             .unwrap_or_default();
         if path != self.bom_excel_loaded_path {
             self.bom_excel_loaded_path = path.clone();
@@ -85,8 +121,9 @@ impl SeexUi {
             {
                 let parent = crate::monitor::normalize_path_string(&parent.to_string_lossy());
                 if let Ok(mut state) = self.state.lock() {
-                    state.bom_output_path = parent;
+                    state.bom_output_path = parent.clone();
                 }
+                output_path = parent;
                 self.refresh_input(InputSlot::BomOutputPath);
                 self.mark_config_dirty();
             }
@@ -101,21 +138,24 @@ impl SeexUi {
                 )
                 .to_string(),
             );
+            bom_export::cancel_bom_preflight(&self.bom_run);
             cx.notify();
             return;
         }
+        let mut loaded_rows = false;
         match bom_export::read_bom_excel(std::path::Path::new(&path)) {
             Ok(rows) => {
                 let count = rows.len();
                 self.bom_rows = rows;
                 self.bom_import_ok = true;
+                loaded_rows = true;
                 self.bom_import_message = Some(match locale::lang() {
                     Lang::En => format!(
-                        "Loaded {count} BOM row(s) from row 3 onward. Preview only — click Export BOM libraries to start exporting."
+                        "Loaded {count} BOM row(s) from row 3 onward. Availability check: schematic, footprint and datasheet show Missing when unavailable and Pending when available; 3D shows Present when a model exists and Missing when none exists. Click Export BOM libraries to export schematic, footprint and datasheet files; 3D is not written as a separate file; Altium's PcbLib keeps it embedded."
                     ),
                     Lang::Zh => {
                         format!(
-                            "已读取 {count} 行 BOM 数据（第一行提示、第二行实例已跳过）；当前仅预览，点击“导出 BOM 库”后才会开始导出。"
+                            "已读取 {count} 行 BOM 数据（第一行提示、第二行实例已跳过）；可下载性检测结果：原理图、封装、规格书不可获取的显示“缺失”，可获取的显示“待导出”；3D 存在时显示“存在”，不存在时显示“缺失”。点击“导出 BOM 库”导出原理图、封装和规格书；3D 不单独输出文件，Altium 封装库内嵌 3D 模型。"
                         )
                     }
                 });
@@ -125,6 +165,36 @@ impl SeexUi {
                 self.bom_import_ok = false;
                 self.bom_import_message = Some(error);
             }
+        }
+        if loaded_rows {
+            // First keep the verified "已导出" marks from disk. The background
+            // availability probe then fills every unresolved item with
+            // 待导出 / 缺失, and sets the 3D result to 存在 / 缺失.
+            let saved_statuses = bom_export::load_saved_bom_statuses(&output_path);
+            if let Ok(mut run) = self.bom_run.lock() {
+                if run.running {
+                    for (key, status) in saved_statuses {
+                        run.row_statuses.entry(key).or_insert(status);
+                    }
+                } else {
+                    run.exported_rows = saved_statuses
+                        .iter()
+                        .filter(|(_, status)| status.all_exported())
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    run.row_statuses = saved_statuses;
+                }
+            }
+            bom_export::spawn_bom_preflight(
+                Arc::clone(&self.bom_run),
+                self.bom_rows.clone(),
+                path,
+                target,
+                output_path,
+                parallel,
+            );
+        } else {
+            bom_export::cancel_bom_preflight(&self.bom_run);
         }
         cx.notify();
     }
@@ -175,6 +245,7 @@ impl SeexUi {
                 self.refresh_input(InputSlot::BomOutputPath);
                 self.bom_excel_loaded_path = copy_text.clone();
                 self.bom_rows.clear();
+                bom_export::cancel_bom_preflight(&self.bom_run);
                 self.bom_import_ok = true;
                 self.bom_import_message = Some(format!(
                     "已生成参考 BOM：{copy_text}。每次点击只生成这一份新文件，不会覆盖上一次；填写第三行后请点“刷新预览”。"
@@ -203,11 +274,12 @@ impl SeexUi {
             cx.notify();
             return;
         }
-        let (target, output_path, workbook_path) = match self.state.lock() {
+        let (target, output_path, workbook_path, parallel) = match self.state.lock() {
             Ok(state) => (
                 state.bom_target.clone(),
                 state.bom_output_path.trim().to_string(),
                 state.bom_excel_path.trim().to_string(),
+                state.export_parallel,
             ),
             Err(_) => return,
         };
@@ -236,6 +308,7 @@ impl SeexUi {
                 .lock()
                 .map(|state| state.export_remove_model_logo)
                 .unwrap_or(true),
+            parallel,
         };
         bom_export::spawn_bom_export(Arc::clone(&self.bom_run), request);
         cx.notify();
@@ -263,7 +336,7 @@ impl SeexUi {
             .map(|state| state.clone())
             .unwrap_or_default();
         let rows = self.bom_rows.clone();
-        let exported_rows = run.exported_rows.clone();
+        let row_statuses = run.row_statuses.clone();
         let import_message = self.bom_import_message.clone();
         let import_ok = self.bom_import_ok;
         let running = run.running;
@@ -331,6 +404,14 @@ impl SeexUi {
                 run.message.clone(),
             ));
         }
+        if run.checking && !running {
+            run_panel = run_panel.child(components::status_box(
+                run.check_message.clone().unwrap_or_else(|| {
+                    locale::t("Checking downloads…", "正在检测可下载性…").to_string()
+                }),
+                theme::primary(),
+            ));
+        }
         if let Some(result) = &run.result {
             let success = result.starts_with("Status: Success");
             let accent = if success {
@@ -355,7 +436,9 @@ impl SeexUi {
                                 .whitespace_normal()
                                 .text_size(px(SMALL))
                                 .text_color(
-                                    if line.starts_with("失败") || line.starts_with("规格书未保存")
+                                    if line.starts_with("失败")
+                                        || line.starts_with("缺失")
+                                        || line.starts_with("规格书未保存")
                                     {
                                         theme::danger()
                                     } else {
@@ -524,8 +607,8 @@ impl SeexUi {
                             .text_size(px(SMALL))
                             .text_color(theme::muted())
                             .child(locale::t(
-                                "Each export first creates a new batch folder inside the export path, then puts schematic libraries, footprint libraries and datasheets inside it.",
-                                "每次导出会先在导出路径下新建一个批次文件夹，再在它里面创建原理图库、封装库、规格书三个文件夹。",
+                                "Each export first creates a new batch folder inside the export path, then puts schematic libraries, footprint libraries and datasheets inside it. Altium footprints keep their 3D model embedded; no separate 3D file is written. Refresh preview checks whether a model is downloadable.",
+                                "每次导出会先在导出路径下新建一个批次文件夹，再在它里面创建原理图库、封装库、规格书三个文件夹。Altium 封装库内嵌 3D 模型，不单独输出 3D 文件；刷新预览会检测是否能下载到 3D 模型。",
                             )),
                     ),
             );
@@ -687,18 +770,16 @@ impl SeexUi {
         );
 
         // ── Loaded rows preview ─────────────────────────────────────────────
-        let mut preview_body = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(8.0))
-            .child(components::section_header(
-                locale::t("Imported rows", "导入预览"),
-                locale::t(
-                    "Each row becomes its own <料号>_A library pair, datasheet and set of five parameters.",
-                    "每一行都会独立生成一套 <料号>_A 原理图库、封装库、规格书，并写入五个参数。",
-                ),
-            ));
+        let mut preview_body =
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(8.0))
+                .child(components::panel_title(locale::t(
+                    "Imported rows",
+                    "导入预览",
+                )));
         if rows.is_empty() {
             preview_body = preview_body.child(components::empty_state(locale::t(
                 "No rows loaded yet. Fill the reference workbook from row 3, choose the Excel above, then use Refresh preview after editing.",
@@ -716,11 +797,11 @@ impl SeexUi {
                     .py(px(4.0))
                     .border_b(px(1.0))
                     .border_color(theme::border())
-                    .child(table_cell("Excel", 54.0))
-                    .child(table_cell(locale::t("Hierarchy", "层次"), 120.0))
-                    .child(table_cell(locale::t("LCSC ID", "嘉立创编号"), 110.0))
-                    .child(table_cell(locale::t("Pin prefix", "管脚号命名"), 100.0))
-                    .child(table_cell(locale::t("Part number", "料号"), 160.0))
+                    .child(table_cell("Excel", 44.0))
+                    .child(table_cell(locale::t("Hierarchy", "层次"), 100.0))
+                    .child(table_cell(locale::t("LCSC ID", "嘉立创编号"), 96.0))
+                    .child(table_cell(locale::t("Pin prefix", "管脚号命名"), 84.0))
+                    .child(table_cell(locale::t("Part number", "料号"), 128.0))
                     .child(
                         div()
                             .flex_1()
@@ -729,8 +810,8 @@ impl SeexUi {
                             .text_color(theme::text_color())
                             .child(locale::t("Detailed parameters", "具体参数")),
                     )
-                    .child(table_cell(locale::t("Output name", "输出库名"), 150.0))
-                    .child(table_cell(locale::t("Status", "状态"), 72.0)),
+                    .child(table_cell(locale::t("Output name", "输出库名"), 132.0))
+                    .child(table_cell(locale::t("Export status", "导出状态"), 332.0)),
             );
             let row_elements = rows.iter().enumerate().map(|(index, row)| {
                 let stripe = if index % 2 == 0 {
@@ -740,17 +821,7 @@ impl SeexUi {
                 };
                 let status_key =
                     bom_export::bom_status_key(&workbook_path, &target, &output_path, row);
-                let exported = exported_rows.contains(&status_key);
-                let status_text = if exported {
-                    locale::t("Exported", "已导出")
-                } else {
-                    locale::t("Pending", "待导出")
-                };
-                let status_color = if exported {
-                    theme::success()
-                } else {
-                    theme::primary()
-                };
+                let statuses = row_statuses.get(&status_key).copied().unwrap_or_default();
                 div()
                     .flex()
                     .flex_row()
@@ -760,18 +831,18 @@ impl SeexUi {
                     .px(px(8.0))
                     .py(px(5.0))
                     .bg(stripe)
-                    .child(table_cell(row.excel_row.to_string(), 54.0))
-                    .child(table_cell(truncate(&row.hierarchy, 30), 120.0))
-                    .child(table_cell(row.lcsc_id.clone(), 110.0))
+                    .child(table_cell(row.excel_row.to_string(), 44.0))
+                    .child(table_cell(truncate(&row.hierarchy, 30), 100.0))
+                    .child(table_cell(row.lcsc_id.clone(), 96.0))
                     .child(table_cell(
                         if row.pin_prefix.is_empty() {
                             "-".to_string()
                         } else {
                             row.pin_prefix.clone()
                         },
-                        100.0,
+                        84.0,
                     ))
-                    .child(table_cell(truncate(&row.part_number, 40), 160.0))
+                    .child(table_cell(truncate(&row.part_number, 40), 128.0))
                     .child(
                         div()
                             .flex_1()
@@ -780,17 +851,34 @@ impl SeexUi {
                             .whitespace_nowrap()
                             .text_size(px(SMALL))
                             .text_color(theme::text_color())
-                            .child(truncate(&row.detail, 90)),
+                            // Keep the complete description passed to the
+                            // view; long text is clipped by the column, not
+                            // shortened in the data.
+                            .child(row.detail.clone()),
                     )
-                    .child(table_cell(row.library_name(), 150.0))
+                    .child(table_cell(row.library_name(), 132.0))
                     .child(
                         div()
-                            .w(px(72.0))
+                            .w(px(332.0))
                             .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(SMALL))
-                            .text_color(status_color)
-                            .child(status_text),
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(artifact_status_chip(
+                                locale::t("Schematic", "原理图"),
+                                statuses.schematic,
+                            ))
+                            .child(artifact_status_chip(
+                                locale::t("Footprint", "封装"),
+                                statuses.footprint,
+                            ))
+                            .child(artifact_status_chip("3D", statuses.model_3d))
+                            .child(artifact_status_chip(
+                                locale::t("Datasheet", "规格书"),
+                                statuses.datasheet,
+                            )),
                     )
             });
             preview_body = preview_body.child(

@@ -309,6 +309,20 @@ fn bom_product_from_value(value: &Value, fallback_id: &str) -> Result<LcscBomPro
         .unwrap_or_default()
         .trim()
         .to_string();
+    // `productModel` is the catalogue's product model ("RP2040"), which is
+    // what Altium's Design Item ID should show. `title` is only a fallback
+    // for the rare record without a model field.
+    let product_model = ["productModel", "title"]
+        .into_iter()
+        .find_map(|key| {
+            result
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| fallback_id.to_string());
     let sku = result
         .get("productCode")
         .and_then(Value::as_str)
@@ -324,6 +338,7 @@ fn bom_product_from_value(value: &Value, fallback_id: &str) -> Result<LcscBomPro
         .map(ToOwned::to_owned);
     Ok(LcscBomProduct {
         sku,
+        product_model,
         package,
         weight_grams,
         datasheet_url,
@@ -377,6 +392,8 @@ mod tests {
             "code": 200,
             "result": {
                 "productCode": "C2040",
+                "productModel": "RP2040",
+                "title": "Raspberry Pi RP2040",
                 "encapStandard": "LQFN-56(7x7)",
                 "weight": 0.180,
                 "productWeight": 0.00018,
@@ -385,6 +402,7 @@ mod tests {
         });
         let product = bom_product_from_value(&value, "C2040").unwrap();
         assert_eq!(product.sku, "C2040");
+        assert_eq!(product.product_model, "RP2040");
         assert_eq!(product.package, "LQFN-56(7x7)");
         assert_eq!(product.weight_text(), "0.18");
         assert_eq!(
@@ -399,6 +417,7 @@ mod tests {
             "code": 200,
             "result": {
                 "productCode": "C1",
+                "productModel": "RC0603FR-0710KL",
                 "encapStandard": "0603",
                 "weight": null,
                 "productWeight": 0.000025,
@@ -406,7 +425,30 @@ mod tests {
             }
         });
         let product = bom_product_from_value(&value, "C1").unwrap();
+        assert_eq!(product.product_model, "RC0603FR-0710KL");
         assert_eq!(product.weight_text(), "0.025");
         assert_eq!(product.datasheet_url, None);
+    }
+
+    #[test]
+    fn bom_model_prefers_product_model_over_the_catalogue_title() {
+        let value = json!({
+            "code": 200,
+            "result": {
+                "productCode": "C2040",
+                "productModel": "RP2040",
+                "title": "Raspberry Pi RP2040",
+                "encapStandard": "LQFN-56(7x7)"
+            }
+        });
+        let product = bom_product_from_value(&value, "C2040").unwrap();
+        assert_eq!(product.product_model, "RP2040");
+
+        let fallback = bom_product_from_value(
+            &json!({"code": 200, "result": {"productCode": "C2040"}}),
+            "C2040",
+        )
+        .unwrap();
+        assert_eq!(fallback.product_model, "C2040");
     }
 }

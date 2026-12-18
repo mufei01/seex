@@ -236,9 +236,8 @@ function createRowHighlightHandler(rowid, refs, net) {
     highlightedFootprints = refs ? refs.map(r => r[1]) : [];
     highlightedNet = net;
     drawHighlights();
-    // Selecting a row is a deliberate action; frame every component it
-    // contains in the board view so none of them is left off-screen.
-    fitViewToSelection();
+    // Selection only changes the highlight; it keeps the current board
+    // pan and zoom untouched.
     EventHandler.emitEvent(
       IBOM_EVENT_TYPES.HIGHLIGHT_EVENT,
       {
@@ -523,14 +522,12 @@ function populateBomBody() {
   highlightHandlers = [];
   footprintIndexToHandler = {};
   netsToHandler = {};
-  // Rebuilding the table invalidates the old row ids. Drop any selection and
-  // the zoomed-in view that belonged to it instead of leaving a stale
-  // highlight on the board.
+  // Rebuilding the table invalidates the old row ids. Drop the stale
+  // selection but keep the board's current pan and zoom.
   var hadSelection = hasSelection();
   clearHighlightedFootprints();
   if (hadSelection) {
     drawHighlights();
-    resetAllTransforms();
   }
   if (settings.bommode == "netlist") {
     bomtable = pcbdata.nets.slice();
@@ -594,8 +591,8 @@ function populateBomBody() {
           var input = document.createElement("input");
           input.type = "checkbox";
           input.onchange = createCheckboxChangeHandler(checkbox, references, tr);
-          // Ticking a check-off column must not also select (and zoom to) the
-          // row; only clicking elsewhere in the row does that.
+          // Ticking a check-off column must not also select the row; only
+          // clicking elsewhere in the row does that.
           input.onclick = function(event) { event.stopPropagation(); };
           setBomCheckboxState(checkbox, input, references);
           if (input.checked && settings.darkenWhenChecked == checkbox) {
@@ -736,7 +733,7 @@ function footprintsClicked(footprintIndexes) {
 function netClicked(net) {
   if (net === null || net === undefined) {
     clearHighlightedFootprints();
-    resetAllTransforms();
+    drawHighlights();
     return;
   }
   if (net in netsToHandler) {
@@ -746,7 +743,6 @@ function netClicked(net) {
     clearHighlightedFootprints();
     highlightedNet = net;
     drawHighlights();
-    fitViewToSelection();
   }
 }
 

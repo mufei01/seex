@@ -5,22 +5,29 @@
 //! `料号,具体参数`. For every row we fetch the catalogue record, write the five
 //! fixed schematic parameters. Every export first creates a new batch folder
 //! under the chosen output directory, then puts three folders inside it:
-//! schematic libraries, footprint libraries and datasheets. All three
-//! artefacts share the `<料号>_A` stem.
+//! schematic libraries, footprint libraries and datasheets. Every artefact
+//! shares the `<料号>_A` stem and has its own export status. 3D models are not
+//! written as separate files by BOM mode: Refresh preview reports whether one
+//! exists (`存在`) or is missing (`缺失`), and Altium PcbLib embeds available
+//! models.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use calamine::{Data, Reader, open_workbook_auto};
+use futures_util::stream::{self, StreamExt};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::altium::pcblib::write_pcblib;
 use crate::altium::schlib::write_schlib;
 use crate::altium::workflow::{
     build_pcblib_library_from_detail, build_schlib_component_from_detail_with_color,
+    step_model_candidates,
 };
 use crate::cli::KicadVersion;
 use crate::custom_params::{CustomParameter, CustomSchParams};
@@ -29,7 +36,7 @@ use crate::kicad::{
     FootprintExporter, KicadLibraryOptions, LibraryManager, SymbolExporter, build_ki_footprint,
     build_ki_symbol, symbol_converter::apply_custom_parameters,
 };
-use crate::lceda::LcedaClient;
+use crate::lceda::{LcedaClient, SearchItem};
 use crate::lcsc::{LcscBomProduct, LcscClient};
 use crate::step_model::ModelCleanup;
 use crate::util::sanitize_filename;
@@ -37,6 +44,9 @@ use crate::util::sanitize_filename;
 pub const SCHEMATIC_FOLDER: &str = "原理图库";
 pub const FOOTPRINT_FOLDER: &str = "封装库";
 pub const DATASHEET_FOLDER: &str = "规格书";
+/// Machine-readable per-artifact results written into each export batch. It
+/// lets Refresh preview restore the real statuses after reopening the app.
+pub const STATUS_MANIFEST_FILE: &str = ".seex-bom-status.json";
 
 /// The five parameter names written into every exported symbol. Their order is
 /// the order shown in the BOM page and in the generated library.
@@ -447,6 +457,62 @@ pub fn custom_params_for_row(row: &BomImportRow, product: &LcscBomProduct) -> Cu
     }
 }
 
+/// Result of one exported artifact. `Pending` only exists before an export
+/// starts; once a row has run every artifact is either exported, absent at
+/// the source, or failed while being fetched/written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BomArtifactState {
+    Checking,
+    #[default]
+    Pending,
+    Exported,
+    /// The source has a 3D model for this row. This is an availability result
+    /// only: BOM mode never writes a separate 3D file or exports 3D on its own.
+    Present,
+    Missing,
+    Failed,
+}
+
+/// Per-artifact status shown in the BOM preview. Schematic, footprint and
+/// datasheet are exported and can become `Exported`. `model_3d` is only an
+/// availability check: after detection it is `Present` ("存在") when a model
+/// exists, `Missing` ("缺失") when none exists, and is never exported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomArtifactStatuses {
+    pub schematic: BomArtifactState,
+    pub footprint: BomArtifactState,
+    pub model_3d: BomArtifactState,
+    pub datasheet: BomArtifactState,
+}
+
+impl BomArtifactStatuses {
+    pub fn export_values(self) -> [BomArtifactState; 3] {
+        [self.schematic, self.footprint, self.datasheet]
+    }
+
+    pub fn exported_count(self) -> usize {
+        self.export_values()
+            .into_iter()
+            .filter(|state| *state == BomArtifactState::Exported)
+            .count()
+    }
+
+    pub fn all_exported(self) -> bool {
+        self.exported_count() == 3
+    }
+}
+
+/// The preliminary downloadability result computed by Refresh preview. A 3D
+/// model is checked here but never downloaded or written by BOM export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BomAvailability {
+    pub schematic: bool,
+    pub footprint: bool,
+    pub model_3d: bool,
+    pub datasheet: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct BomRunState {
     pub running: bool,
@@ -458,8 +524,21 @@ pub struct BomRunState {
     pub output_dir: String,
     pub failed: Vec<String>,
     pub warnings: Vec<String>,
-    /// Rows already exported successfully, keyed by `bom_status_key`.
+    /// Rows whose three exported artifacts were all written, keyed by
+    /// `bom_status_key`.
     pub exported_rows: HashSet<String>,
+    /// Latest per-artifact state for every exported row context. Refreshing
+    /// the preview reloads exported marks and then runs the availability check.
+    pub row_statuses: HashMap<String, BomArtifactStatuses>,
+    /// Whether the background Refresh-preview availability check is running.
+    pub checking: bool,
+    pub check_message: Option<String>,
+    /// Bumped whenever a newer preview check starts or is cancelled; older
+    /// background checks drop their results instead of overwriting the UI.
+    pub check_generation: u64,
+    /// Bumped when an export starts. A check that began before that export may
+    /// still fill the 3D hint, but must not overwrite export results.
+    pub export_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -470,7 +549,255 @@ pub struct BomExportRequest {
     pub output_dir: PathBuf,
     pub schematic_stroke_color: [u8; 3],
     pub schematic_fill_color: Option<[u8; 3]>,
+    /// Remove the EasyEDA logo from 3D models embedded in Altium PcbLib.
+    /// BOM mode never writes a separate 3D file.
     pub remove_model_logo: bool,
+    /// Maximum number of BOM rows fetched and exported at the same time.
+    pub parallel: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BomArtifact {
+    Schematic,
+    Footprint,
+    Datasheet,
+}
+
+impl BomArtifact {
+    const ALL: [Self; 3] = [Self::Schematic, Self::Footprint, Self::Datasheet];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Schematic => "原理图",
+            Self::Footprint => "封装",
+            Self::Datasheet => "规格书",
+        }
+    }
+
+    fn slot(self, statuses: &mut BomArtifactStatuses) -> &mut BomArtifactState {
+        match self {
+            Self::Schematic => &mut statuses.schematic,
+            Self::Footprint => &mut statuses.footprint,
+            Self::Datasheet => &mut statuses.datasheet,
+        }
+    }
+}
+
+enum ArtifactOutcome {
+    Exported,
+    Missing(String),
+    Failed(String),
+}
+
+impl ArtifactOutcome {
+    fn exported() -> Self {
+        Self::Exported
+    }
+
+    fn missing(message: impl Into<String>) -> Self {
+        Self::Missing(message.into())
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+#[derive(Default)]
+struct BomRowReport {
+    statuses: BomArtifactStatuses,
+    /// Missing/failed details as `(state, "<artifact>：<detail>")`.
+    notices: Vec<(BomArtifactState, String)>,
+}
+
+impl BomRowReport {
+    fn set(&mut self, artifact: BomArtifact, outcome: ArtifactOutcome) {
+        let (state, detail) = match outcome {
+            ArtifactOutcome::Exported => (BomArtifactState::Exported, None),
+            ArtifactOutcome::Missing(detail) => (BomArtifactState::Missing, Some(detail)),
+            ArtifactOutcome::Failed(detail) => (BomArtifactState::Failed, Some(detail)),
+        };
+        *artifact.slot(&mut self.statuses) = state;
+        if let Some(detail) = detail {
+            self.notices
+                .push((state, format!("{}：{detail}", artifact.label())));
+        }
+    }
+
+    fn fail(&mut self, artifacts: &[BomArtifact], message: &str) {
+        for artifact in artifacts {
+            self.set(*artifact, ArtifactOutcome::failed(message));
+        }
+    }
+
+    fn fail_all(&mut self, message: &str) {
+        self.fail(&BomArtifact::ALL, message);
+    }
+}
+
+enum FootprintSource {
+    Ready(Value),
+    Missing,
+    Failed(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct BomStatusManifest {
+    version: u32,
+    target: String,
+    workbook_path: String,
+    output_dir: String,
+    rows: Vec<BomManifestRow>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BomManifestRow {
+    key: String,
+    library: String,
+    statuses: BomArtifactStatuses,
+}
+
+struct BomArtifactFiles {
+    schematic: PathBuf,
+    footprint: PathBuf,
+    datasheet: PathBuf,
+}
+
+impl BomArtifactFiles {
+    fn for_row(batch_dir: &Path, target: &str, library: &str) -> Self {
+        let kicad = target.trim().eq_ignore_ascii_case("kicad");
+        Self {
+            schematic: if kicad {
+                batch_dir
+                    .join(SCHEMATIC_FOLDER)
+                    .join(format!("{library}.kicad_sym"))
+            } else {
+                batch_dir
+                    .join(SCHEMATIC_FOLDER)
+                    .join(format!("{library}.SchLib"))
+            },
+            footprint: if kicad {
+                batch_dir
+                    .join(FOOTPRINT_FOLDER)
+                    .join(format!("{library}.pretty"))
+                    .join(format!("{library}.kicad_mod"))
+            } else {
+                batch_dir
+                    .join(FOOTPRINT_FOLDER)
+                    .join(format!("{library}.PcbLib"))
+            },
+            datasheet: batch_dir
+                .join(DATASHEET_FOLDER)
+                .join(format!("{library}.pdf")),
+        }
+    }
+
+    fn present(&self) -> [bool; 3] {
+        [
+            self.schematic.is_file(),
+            self.footprint.is_file(),
+            self.datasheet.is_file(),
+        ]
+    }
+}
+
+fn reconcile_status(recorded: BomArtifactState, present: bool) -> BomArtifactState {
+    if present {
+        BomArtifactState::Exported
+    } else if recorded == BomArtifactState::Exported {
+        // The manifest says it was exported, but the file has since been
+        // removed or moved. Refreshing the preview must reveal the gap.
+        BomArtifactState::Missing
+    } else {
+        recorded
+    }
+}
+
+/// Loads the newest export results below `output_dir`. Each batch carries its
+/// own manifest, so an edited workbook row (whose status key changes) cannot
+/// inherit an old file's "exported" mark. Files are rechecked on every call.
+pub fn load_saved_bom_statuses(output_dir: &str) -> HashMap<String, BomArtifactStatuses> {
+    let root = Path::new(output_dir.trim());
+    let Ok(entries) = fs::read_dir(root) else {
+        return HashMap::new();
+    };
+    let mut batches: Vec<(String, PathBuf, SystemTime)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            if !dir.is_dir() || !dir.join(STATUS_MANIFEST_FILE).is_file() {
+                return None;
+            }
+            let modified = dir
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                dir,
+                modified,
+            ))
+        })
+        .collect();
+    // Newest batch first: a later failed attempt must not be hidden by an
+    // older batch that happened to export the same row.
+    batches.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+
+    let mut statuses = HashMap::new();
+    for (_, dir, _) in batches {
+        let Ok(content) = fs::read_to_string(dir.join(STATUS_MANIFEST_FILE)) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<BomStatusManifest>(&content) else {
+            continue;
+        };
+        // Version 1 also carried 3D export marks; those are ignored here and
+        // replaced by the new availability check. The other three statuses
+        // are compatible and still save a re-export after upgrading.
+        if !matches!(manifest.version, 1 | 2) {
+            continue;
+        }
+        for row in manifest.rows {
+            if statuses.contains_key(&row.key) {
+                continue;
+            }
+            let present = BomArtifactFiles::for_row(&dir, &manifest.target, &row.library).present();
+            let recorded = row.statuses.export_values();
+            let reconciled =
+                std::array::from_fn(|index| reconcile_status(recorded[index], present[index]));
+            let [schematic, footprint, datasheet] = reconciled;
+            statuses.insert(
+                row.key,
+                BomArtifactStatuses {
+                    schematic,
+                    footprint,
+                    // 3D is only an availability hint, never an exported
+                    // artifact. Refresh preview runs the check again.
+                    model_3d: BomArtifactState::Pending,
+                    datasheet,
+                },
+            );
+        }
+    }
+    statuses
+}
+
+fn write_status_manifest(
+    batch_dir: &Path,
+    request: &BomExportRequest,
+    rows: Vec<BomManifestRow>,
+) -> Result<(), String> {
+    let manifest = BomStatusManifest {
+        version: 2,
+        target: request.target.clone(),
+        workbook_path: request.workbook_path.clone(),
+        output_dir: request.output_dir.to_string_lossy().into_owned(),
+        rows,
+    };
+    let content = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| format!("序列化 BOM 导出状态失败：{error}"))?;
+    fs::write(batch_dir.join(STATUS_MANIFEST_FILE), content)
+        .map_err(|error| format!("写入 BOM 导出状态失败：{error}"))
 }
 
 fn color_bgr(color: [u8; 3]) -> i32 {
@@ -529,6 +856,7 @@ pub fn create_export_batch_dir(root: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn spawn_bom_export(state: Arc<Mutex<BomRunState>>, request: BomExportRequest) {
+    let output_context = request.output_dir.to_string_lossy().into_owned();
     if let Ok(mut state) = state.lock() {
         if state.running {
             return;
@@ -541,6 +869,29 @@ pub fn spawn_bom_export(state: Arc<Mutex<BomRunState>>, request: BomExportReques
         state.output_dir.clear();
         state.failed.clear();
         state.warnings.clear();
+        state.export_epoch = state.export_epoch.wrapping_add(1);
+        // A new attempt starts every row in its input context as pending.
+        // Completed rows are filled in as soon as their own work finishes.
+        for row in &request.rows {
+            let key = bom_status_key(
+                &request.workbook_path,
+                &request.target,
+                &output_context,
+                row,
+            );
+            state.exported_rows.remove(&key);
+            let entry = state.row_statuses.entry(key).or_default();
+            entry.schematic = BomArtifactState::Pending;
+            entry.footprint = BomArtifactState::Pending;
+            entry.datasheet = BomArtifactState::Pending;
+            // 3D is never exported separately: keep the availability result
+            // that Refresh preview produced (`Present` / `Missing`), or let a
+            // still-running check finish. Only a legacy 3D export mark is
+            // folded into the availability result.
+            if entry.model_3d == BomArtifactState::Exported {
+                entry.model_3d = BomArtifactState::Present;
+            }
+        }
     }
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -567,6 +918,236 @@ fn update_progress(state: &Arc<Mutex<BomRunState>>, current: usize, message: Str
     }
 }
 
+/// Invalidates an in-flight Refresh-preview check, for example when the
+/// workbook path was cleared or could not be read.
+pub fn cancel_bom_preflight(state: &Arc<Mutex<BomRunState>>) {
+    if let Ok(mut run) = state.lock() {
+        run.check_generation = run.check_generation.wrapping_add(1);
+        run.checking = false;
+        run.check_message = None;
+    }
+}
+
+fn preflight_status(available: bool) -> BomArtifactState {
+    if available {
+        BomArtifactState::Pending
+    } else {
+        BomArtifactState::Missing
+    }
+}
+
+fn preflight_model_status(available: bool) -> BomArtifactState {
+    if available {
+        BomArtifactState::Present
+    } else {
+        BomArtifactState::Missing
+    }
+}
+
+fn apply_preflight(
+    statuses: &mut BomArtifactStatuses,
+    availability: BomAvailability,
+    protect_export_results: bool,
+) {
+    if !protect_export_results {
+        // An already written file stays "已导出". Every other item takes the
+        // preliminary result: available -> "待导出", unavailable -> "缺失".
+        if statuses.schematic != BomArtifactState::Exported {
+            statuses.schematic = preflight_status(availability.schematic);
+        }
+        if statuses.footprint != BomArtifactState::Exported {
+            statuses.footprint = preflight_status(availability.footprint);
+        }
+        if statuses.datasheet != BomArtifactState::Exported {
+            statuses.datasheet = preflight_status(availability.datasheet);
+        }
+    }
+    // 3D is never exported separately in BOM mode. Once detection finishes,
+    // its column reports whether a model exists: "存在" or "缺失".
+    statuses.model_3d = preflight_model_status(availability.model_3d);
+}
+
+async fn preflight_bom_row(
+    row: &BomImportRow,
+    target: &str,
+    lceda: &LcedaClient,
+    lcsc: &LcscClient,
+    easyeda: &EasyedaApi,
+) -> BomAvailability {
+    if target.trim().eq_ignore_ascii_case("kicad") {
+        let (product, component) = tokio::join!(
+            lcsc.bom_product(&row.lcsc_id),
+            easyeda.get_component_data(&row.lcsc_id)
+        );
+        let datasheet = product
+            .ok()
+            .and_then(|product| product.datasheet_url)
+            .is_some_and(|url| !url.trim().is_empty());
+        let Ok(data) = component else {
+            return BomAvailability {
+                datasheet,
+                ..BomAvailability::default()
+            };
+        };
+        return BomAvailability {
+            schematic: build_ki_symbol(&data, "preview", "preview:preview".to_string()).is_ok(),
+            footprint: build_ki_footprint(&data, "preview").is_ok(),
+            model_3d: data
+                .model_3d
+                .as_ref()
+                .is_some_and(|model| !model.uuid.trim().is_empty()),
+            datasheet,
+        };
+    }
+
+    // Altium: ask the search result which symbol/footprint/model records it
+    // exposes, confirm the symbol/footprint documents answer, and use the
+    // catalogue datasheet URL. This is a metadata-level availability probe;
+    // no model or datasheet bytes are downloaded by preview.
+    let (product, item) = tokio::join!(
+        lcsc.bom_product(&row.lcsc_id),
+        lceda.select_item(&row.lcsc_id, 1)
+    );
+    let datasheet = product
+        .ok()
+        .and_then(|product| product.datasheet_url)
+        .is_some_and(|url| !url.trim().is_empty());
+    let Ok(item) = item else {
+        return BomAvailability {
+            datasheet,
+            ..BomAvailability::default()
+        };
+    };
+    let symbol_uuid = item.symbol_uuid();
+    let footprint_uuid = item.footprint_uuid();
+    let symbol_detail = async {
+        match symbol_uuid.as_deref() {
+            Some(uuid) => lceda.component_detail(uuid).await.is_ok(),
+            None => false,
+        }
+    };
+    let footprint_detail = async {
+        match footprint_uuid.as_deref() {
+            Some(uuid) => lceda.component_detail(uuid).await.ok(),
+            None => None,
+        }
+    };
+    let (schematic, footprint_detail) = tokio::join!(symbol_detail, footprint_detail);
+    let empty_footprint = Value::Null;
+    let model_3d =
+        !step_model_candidates(&item, footprint_detail.as_ref().unwrap_or(&empty_footprint))
+            .is_empty();
+    BomAvailability {
+        schematic,
+        footprint: footprint_detail.is_some(),
+        model_3d,
+        datasheet,
+    }
+}
+
+/// Runs the preliminary downloadability check on a worker thread and fills the
+/// per-row statuses as results arrive. Called by Refresh preview (and initial
+/// import), never by the synchronous workbook parser itself.
+pub fn spawn_bom_preflight(
+    state: Arc<Mutex<BomRunState>>,
+    rows: Vec<BomImportRow>,
+    workbook_path: String,
+    target: String,
+    output_dir: String,
+    parallel: usize,
+) {
+    let keys: Vec<String> = rows
+        .iter()
+        .map(|row| bom_status_key(&workbook_path, &target, &output_dir, row))
+        .collect();
+    let (generation, export_epoch, started_during_export) = {
+        let Ok(mut run) = state.lock() else {
+            return;
+        };
+        run.check_generation = run.check_generation.wrapping_add(1);
+        let generation = run.check_generation;
+        let export_epoch = run.export_epoch;
+        let started_during_export = run.running;
+        run.checking = true;
+        run.check_message = Some("正在检测可下载性…".to_string());
+        for key in &keys {
+            let statuses = run.row_statuses.entry(key.clone()).or_default();
+            statuses.model_3d = BomArtifactState::Checking;
+            if !started_during_export {
+                for slot in [
+                    &mut statuses.schematic,
+                    &mut statuses.footprint,
+                    &mut statuses.datasheet,
+                ] {
+                    if *slot != BomArtifactState::Exported {
+                        *slot = BomArtifactState::Checking;
+                    }
+                }
+            }
+        }
+        (generation, export_epoch, started_during_export)
+    };
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                if let Ok(mut run) = state.lock()
+                    && run.check_generation == generation
+                {
+                    run.checking = false;
+                    run.check_message = None;
+                }
+                return;
+            }
+        };
+        runtime.block_on(async {
+            let lceda = LcedaClient::new();
+            let lcsc = LcscClient::new();
+            let easyeda = EasyedaApi::new();
+            let total = keys.len();
+            let parallel = parallel.max(1).min(total.max(1));
+            let (lceda_ref, lcsc_ref, easyeda_ref) = (&lceda, &lcsc, &easyeda);
+            let (target_ref, keys_ref) = (&target, &keys);
+            let jobs = stream::iter(rows.into_iter().enumerate().map(move |(index, row)| {
+                let (lceda_ref, lcsc_ref, easyeda_ref) = (lceda_ref, lcsc_ref, easyeda_ref);
+                let target_ref = target_ref;
+                async move {
+                    let availability =
+                        preflight_bom_row(&row, target_ref, lceda_ref, lcsc_ref, easyeda_ref).await;
+                    (index, availability)
+                }
+            }))
+            .buffer_unordered(parallel);
+            futures_util::pin_mut!(jobs);
+            let mut completed = 0usize;
+            while let Some((index, availability)) = jobs.next().await {
+                let Ok(mut run) = state.lock() else {
+                    break;
+                };
+                if run.check_generation != generation {
+                    break;
+                }
+                let protect_export_results =
+                    started_during_export || run.export_epoch != export_epoch;
+                if let Some(statuses) = run.row_statuses.get_mut(&keys_ref[index]) {
+                    apply_preflight(statuses, availability, protect_export_results);
+                }
+                completed += 1;
+                run.check_message = Some(format!("正在检测可下载性 {completed}/{total}…"));
+            }
+            if let Ok(mut run) = state.lock()
+                && run.check_generation == generation
+            {
+                run.checking = false;
+                run.check_message = None;
+            }
+        });
+    });
+}
+
 async fn run_bom_export(
     request: &BomExportRequest,
     state: &Arc<Mutex<BomRunState>>,
@@ -585,60 +1166,118 @@ async fn run_bom_export(
     let easyeda = EasyedaApi::new();
     let models = Arc::new(ModelCleanup::new(request.remove_model_logo));
     let total = request.rows.len();
-    let mut succeeded = 0usize;
-    let mut failed = Vec::new();
-    let mut warnings = Vec::new();
+    let parallel = request.parallel.max(1).min(total.max(1));
+    let output_context = request.output_dir.to_string_lossy().into_owned();
 
-    for (index, row) in request.rows.iter().enumerate() {
-        let library = row.library_name();
+    // BOM rows are independent (their library stems are checked for duplicates
+    // when the workbook is read), so fetch and export several at once. The
+    // previous row-by-row loop waited for every network round trip in order.
+    let (lceda_ref, lcsc_ref, easyeda_ref, models_ref) = (&lceda, &lcsc, &easyeda, &models);
+    let jobs = stream::iter(request.rows.iter().enumerate().map(move |(index, row)| {
+        let (lceda_ref, lcsc_ref, easyeda_ref, models_ref) =
+            (lceda_ref, lcsc_ref, easyeda_ref, models_ref);
+        async move {
+            let result = export_bom_row(
+                request,
+                row,
+                schematic_dir,
+                footprint_dir,
+                datasheet_dir,
+                lceda_ref,
+                lcsc_ref,
+                easyeda_ref,
+                models_ref,
+            )
+            .await;
+            (index, result)
+        }
+    }))
+    .buffer_unordered(parallel);
+    futures_util::pin_mut!(jobs);
+    let mut completed = 0usize;
+    let mut ordered: Vec<(usize, BomRowReport)> = Vec::with_capacity(total);
+    while let Some((index, mut report)) = jobs.next().await {
+        let row = &request.rows[index];
+        let key = bom_status_key(
+            &request.workbook_path,
+            &request.target,
+            &output_context,
+            row,
+        );
+        if let Ok(mut run) = state.lock() {
+            // Export never writes a separate 3D file in BOM mode. Preserve the
+            // availability result produced by Refresh preview (`Present` =
+            // exists, `Missing` = does not exist, `Checking` = still probing).
+            report.statuses.model_3d = run
+                .row_statuses
+                .get(&key)
+                .map(|statuses| statuses.model_3d)
+                .unwrap_or_default();
+            if report.statuses.all_exported() {
+                run.exported_rows.insert(key.clone());
+            } else {
+                run.exported_rows.remove(&key);
+            }
+            run.row_statuses.insert(key, report.statuses);
+        }
+        completed += 1;
         update_progress(
             state,
-            index,
+            completed,
             format!(
-                "{}/{}：正在查找 {}（{}）…",
-                index + 1,
-                total,
+                "已完成 {completed}/{total}：{}（{}）",
                 row.lcsc_id,
-                library
+                row.library_name()
             ),
         );
-        let result = export_bom_row(
-            request,
-            row,
-            &library,
-            &lceda,
-            &lcsc,
-            &easyeda,
-            &models,
-            schematic_dir,
-            footprint_dir,
-            datasheet_dir,
-        )
-        .await;
-        match result {
-            Ok(warning) => {
-                succeeded += 1;
-                let key = bom_status_key(
-                    &request.workbook_path,
-                    &request.target,
-                    &request.output_dir.to_string_lossy(),
-                    row,
-                );
-                if let Ok(mut run) = state.lock() {
-                    run.exported_rows.insert(key);
-                }
-                if let Some(warning) = warning {
-                    warnings.push(format!("{library}：{warning}"));
-                }
-            }
-            Err(error) => {
-                failed.push(format!(
-                    "第 {} 行 {}（{}）：{error}",
-                    row.excel_row, row.lcsc_id, library
-                ));
+        ordered.push((index, report));
+    }
+    ordered.sort_by_key(|(index, _)| *index);
+
+    let mut failed = Vec::new();
+    let mut warnings = Vec::new();
+    let mut manifest_rows = Vec::with_capacity(total);
+    let mut artifact_counts = [0usize; 3];
+    let mut model_available = 0usize;
+    let mut complete_rows = 0usize;
+    for (index, report) in ordered {
+        let row = &request.rows[index];
+        let library = row.library_name();
+        if report.statuses.all_exported() {
+            complete_rows += 1;
+        }
+        for (count, state) in artifact_counts
+            .iter_mut()
+            .zip(report.statuses.export_values())
+        {
+            if state == BomArtifactState::Exported {
+                *count += 1;
             }
         }
-        update_progress(state, index + 1, format!("已完成 {}/{}", index + 1, total));
+        if report.statuses.model_3d == BomArtifactState::Present {
+            model_available += 1;
+        }
+        for (artifact_state, message) in report.notices {
+            let line = format!(
+                "第 {} 行 {}（{}）：{message}",
+                row.excel_row, row.lcsc_id, library
+            );
+            if artifact_state == BomArtifactState::Failed {
+                failed.push(line);
+            } else {
+                warnings.push(line);
+            }
+        }
+        manifest_rows.push(BomManifestRow {
+            key: bom_status_key(
+                &request.workbook_path,
+                &request.target,
+                &output_context,
+                row,
+            ),
+            library,
+            statuses: report.statuses,
+        });
     }
 
     if let Ok(mut state) = state.lock() {
@@ -646,78 +1285,52 @@ async fn run_bom_export(
         state.failed = failed.clone();
         state.warnings = warnings.clone();
     }
+    let manifest_error = write_status_manifest(&batch_dir, request, manifest_rows).err();
 
     let mut lines = vec![
-        if failed.is_empty() {
+        if complete_rows == total && total > 0 {
             "Status: Success".to_string()
         } else {
             "Status: Completed with errors".to_string()
         },
         format!("BOM 行数: {total}"),
-        format!("已导出: {succeeded} | 失败: {}", failed.len()),
+        format!("完整导出: {complete_rows}/{total} 行"),
+        format!(
+            "原理图: {}/{} | 封装: {}/{} | 规格书: {}/{} | 3D 存在: {}/{}",
+            artifact_counts[0],
+            total,
+            artifact_counts[1],
+            total,
+            artifact_counts[2],
+            total,
+            model_available,
+            total
+        ),
         format!("耗时: {:.1}s", started.elapsed().as_secs_f32()),
         format!("本次导出文件夹: {}", batch_dir.display()),
         format!("EDA 目标: {}", target_label(&request.target)),
+        format!("并行行数: {parallel}"),
     ];
+    if let Some(error) = manifest_error {
+        lines.push(format!("状态保存失败: {error}"));
+    }
     for message in &failed {
         lines.push(format!("失败: {message}"));
     }
     for message in &warnings {
-        lines.push(format!("规格书未保存: {message}"));
+        lines.push(format!("缺失: {message}"));
     }
     Ok(lines.join("\n"))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn export_bom_row(
-    request: &BomExportRequest,
-    row: &BomImportRow,
-    library: &str,
-    lceda: &LcedaClient,
+async fn export_bom_datasheet(
     lcsc: &LcscClient,
-    easyeda: &EasyedaApi,
-    models: &Arc<ModelCleanup>,
-    schematic_dir: &Path,
-    footprint_dir: &Path,
+    product: &LcscBomProduct,
+    library: &str,
     datasheet_dir: &Path,
-) -> Result<Option<String>, String> {
-    let product = lcsc
-        .bom_product(&row.lcsc_id)
-        .await
-        .map_err(|error| format!("查询嘉立创商品信息失败：{error}"))?;
-    let custom = custom_params_for_row(row, &product);
-    match request.target.trim().to_ascii_lowercase().as_str() {
-        "kicad" => {
-            export_kicad_bom_libraries(
-                easyeda,
-                row,
-                &custom,
-                library,
-                schematic_dir,
-                footprint_dir,
-            )
-            .await?;
-        }
-        "cadence" => {
-            return Err("BOM 导出模式目前支持 Altium 和 KiCad；Cadence 请使用普通导出".to_string());
-        }
-        _ => {
-            export_altium_bom_libraries(
-                request,
-                row,
-                &custom,
-                library,
-                lceda,
-                models,
-                schematic_dir,
-                footprint_dir,
-            )
-            .await?;
-        }
-    }
-
+) -> ArtifactOutcome {
     let Some(url) = product.datasheet_url.as_deref() else {
-        return Ok(Some("嘉立创未提供规格书下载地址".to_string()));
+        return ArtifactOutcome::missing("嘉立创未提供规格书下载地址");
     };
     let url = if let Some(rest) = url.strip_prefix("//") {
         format!("https:{rest}")
@@ -726,69 +1339,213 @@ async fn export_bom_row(
     };
     let path = datasheet_dir.join(format!("{library}.pdf"));
     match lcsc.download_datasheet(&url, &path).await {
-        Ok(()) => Ok(None),
-        Err(error) => Ok(Some(format!(
-            "规格书下载失败（{}）：{error}",
-            path.display()
-        ))),
+        Ok(()) => ArtifactOutcome::exported(),
+        Err(error) => {
+            ArtifactOutcome::failed(format!("规格书下载失败（{}）：{error}", path.display()))
+        }
     }
 }
 
-async fn export_altium_bom_libraries(
+#[allow(clippy::too_many_arguments)]
+async fn export_bom_row(
     request: &BomExportRequest,
     row: &BomImportRow,
+    schematic_dir: &Path,
+    footprint_dir: &Path,
+    datasheet_dir: &Path,
+    lceda: &LcedaClient,
+    lcsc: &LcscClient,
+    easyeda: &EasyedaApi,
+    models: &Arc<ModelCleanup>,
+) -> BomRowReport {
+    let library = row.library_name();
+    let target = request.target.trim().to_ascii_lowercase();
+    if target == "cadence" {
+        let mut report = BomRowReport::default();
+        report.fail_all("BOM 导出模式目前支持 Altium 和 KiCad；Cadence 请使用普通导出");
+        return report;
+    }
+    let kicad = target == "kicad";
+
+    // The catalogue metadata and the LCEDA item are independent; fetching them
+    // together saves a full round trip for every Altium part.
+    let item_future = async {
+        if kicad {
+            Ok(None)
+        } else {
+            lceda.select_item(&row.lcsc_id, 1).await.map(Some)
+        }
+    };
+    let (product_result, item_result) = tokio::join!(lcsc.bom_product(&row.lcsc_id), item_future);
+    let product = match product_result {
+        Ok(product) => product,
+        Err(error) => {
+            let mut report = BomRowReport::default();
+            report.fail_all(&format!("查询嘉立创商品信息失败：{error}"));
+            return report;
+        }
+    };
+    let custom = custom_params_for_row(row, &product);
+
+    let datasheet = export_bom_datasheet(lcsc, &product, &library, datasheet_dir);
+    let libraries = async {
+        if kicad {
+            export_kicad_bom_libraries(
+                easyeda,
+                row,
+                &custom,
+                &library,
+                schematic_dir,
+                footprint_dir,
+            )
+            .await
+        } else {
+            match item_result {
+                Ok(Some(item)) => {
+                    export_altium_bom_libraries(
+                        request,
+                        &product,
+                        &custom,
+                        &library,
+                        &item,
+                        lceda,
+                        models,
+                        schematic_dir,
+                        footprint_dir,
+                    )
+                    .await
+                }
+                Ok(None) => unreachable!("Altium item lookup always returns Some"),
+                Err(error) => {
+                    let mut report = BomRowReport::default();
+                    report.fail_all(&format!("定位物料失败：{error}"));
+                    report
+                }
+            }
+        }
+    };
+    let (datasheet, mut report) = tokio::join!(datasheet, libraries);
+    report.set(BomArtifact::Datasheet, datasheet);
+    report
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_altium_bom_libraries(
+    request: &BomExportRequest,
+    product: &LcscBomProduct,
     custom: &CustomSchParams,
     library: &str,
+    item: &SearchItem,
     lceda: &LcedaClient,
     models: &Arc<ModelCleanup>,
     schematic_dir: &Path,
     footprint_dir: &Path,
-) -> Result<(), String> {
-    let item = lceda
-        .select_item(&row.lcsc_id, 1)
-        .await
-        .map_err(|error| format!("定位物料失败：{error}"))?;
-    let symbol_uuid = item
-        .symbol_uuid()
-        .ok_or_else(|| "该物料没有原理图符号".to_string())?;
-    let footprint_uuid = item
-        .footprint_uuid()
-        .ok_or_else(|| "该物料没有 PCB 封装".to_string())?;
-    let symbol_data = lceda
-        .component_detail(&symbol_uuid)
-        .await
-        .map_err(|error| format!("获取原理图符号失败：{error}"))?;
-    let footprint_data = lceda
-        .component_detail(&footprint_uuid)
-        .await
-        .map_err(|error| format!("获取 PCB 封装失败：{error}"))?;
+) -> BomRowReport {
+    let mut report = BomRowReport::default();
+    let symbol_uuid = item.symbol_uuid();
+    let footprint_uuid = item.footprint_uuid();
 
-    let component = build_schlib_component_from_detail_with_color(
-        &item,
-        &symbol_data,
-        library,
-        Some(library),
-        Some(&format!("{library}.PcbLib")),
-        None,
-        color_bgr(request.schematic_stroke_color),
-        fill_bgr(request.schematic_fill_color),
-        custom,
-    )
-    .map_err(|error| format!("生成原理图库失败：{error}"))?;
-    let schematic_path = schematic_dir.join(format!("{library}.SchLib"));
-    write_schlib(&component, &schematic_path)
-        .map_err(|error| format!("写入 {} 失败：{error}", schematic_path.display()))?;
+    // Symbol and footprint documents are also independent; request both now
+    // instead of waiting for the symbol before even asking for the footprint.
+    let symbol_detail = async {
+        match symbol_uuid.as_deref() {
+            Some(uuid) => Some(lceda.component_detail(uuid).await),
+            None => None,
+        }
+    };
+    let footprint_detail = async {
+        match footprint_uuid.as_deref() {
+            Some(uuid) => Some(lceda.component_detail(uuid).await),
+            None => None,
+        }
+    };
+    let (symbol_detail, footprint_detail) = tokio::join!(symbol_detail, footprint_detail);
 
-    let footprint_library =
-        build_pcblib_library_from_detail(lceda, &item, &footprint_data, library, models)
-            .await
-            .map_err(|error| format!("生成封装库失败：{error}"))?;
-    let footprint_path = footprint_dir.join(format!("{library}.PcbLib"));
-    write_pcblib(&footprint_library, &footprint_path)
-        .map_err(|error| format!("写入 {} 失败：{error}", footprint_path.display()))?;
-    Ok(())
+    match symbol_detail {
+        None => report.set(
+            BomArtifact::Schematic,
+            ArtifactOutcome::missing("该物料没有原理图符号"),
+        ),
+        Some(Err(error)) => report.set(
+            BomArtifact::Schematic,
+            ArtifactOutcome::failed(format!("获取原理图符号失败：{error}")),
+        ),
+        Some(Ok(symbol_data)) => {
+            // Altium shows the library component name as Design Item ID.
+            // Use only the catalogue's product model here, while the output
+            // file stays named after the user's PLM `<料号>_A` stem.
+            let symbol_name = product.design_item_id(library);
+            let built = build_schlib_component_from_detail_with_color(
+                item,
+                &symbol_data,
+                symbol_name,
+                Some(library),
+                Some(&format!("{library}.PcbLib")),
+                None,
+                color_bgr(request.schematic_stroke_color),
+                fill_bgr(request.schematic_fill_color),
+                custom,
+            );
+            let outcome = match built {
+                Err(error) => ArtifactOutcome::failed(format!("生成原理图库失败：{error}")),
+                Ok(component) => {
+                    let schematic_path = schematic_dir.join(format!("{library}.SchLib"));
+                    match write_schlib(&component, &schematic_path) {
+                        Ok(()) => ArtifactOutcome::exported(),
+                        Err(error) => ArtifactOutcome::failed(format!(
+                            "写入 {} 失败：{error}",
+                            schematic_path.display()
+                        )),
+                    }
+                }
+            };
+            report.set(BomArtifact::Schematic, outcome);
+        }
+    }
+
+    let footprint_source = match footprint_uuid {
+        None => FootprintSource::Missing,
+        Some(_) => match footprint_detail {
+            Some(Ok(data)) => FootprintSource::Ready(data),
+            Some(Err(error)) => FootprintSource::Failed(format!("获取 PCB 封装失败：{error}")),
+            None => FootprintSource::Missing,
+        },
+    };
+
+    match footprint_source {
+        FootprintSource::Ready(footprint_data) => {
+            // Keep the 3D model inside Altium's PcbLib, where Altium Designer
+            // needs it. BOM mode still does not write a separate 3D file.
+            let generated =
+                build_pcblib_library_from_detail(lceda, item, &footprint_data, library, models)
+                    .await;
+            let outcome = match generated {
+                Err(error) => ArtifactOutcome::failed(format!("生成封装库失败：{error}")),
+                Ok(footprint_library) => {
+                    let footprint_path = footprint_dir.join(format!("{library}.PcbLib"));
+                    match write_pcblib(&footprint_library, &footprint_path) {
+                        Ok(()) => ArtifactOutcome::exported(),
+                        Err(error) => ArtifactOutcome::failed(format!(
+                            "写入 {} 失败：{error}",
+                            footprint_path.display()
+                        )),
+                    }
+                }
+            };
+            report.set(BomArtifact::Footprint, outcome);
+        }
+        FootprintSource::Missing => report.set(
+            BomArtifact::Footprint,
+            ArtifactOutcome::missing("该物料没有 PCB 封装"),
+        ),
+        FootprintSource::Failed(error) => {
+            report.set(BomArtifact::Footprint, ArtifactOutcome::failed(error))
+        }
+    }
+    report
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn export_kicad_bom_libraries(
     easyeda: &EasyedaApi,
     row: &BomImportRow,
@@ -796,44 +1553,77 @@ async fn export_kicad_bom_libraries(
     library: &str,
     schematic_dir: &Path,
     footprint_dir: &Path,
-) -> Result<(), String> {
-    let component_data = easyeda
-        .get_component_data(&row.lcsc_id)
-        .await
-        .map_err(|error| format!("获取嘉立创元件数据失败：{error}"))?;
-
-    let symbol_library = KicadLibraryOptions {
-        output: schematic_dir.to_path_buf(),
-        library_name: Some(library.to_string()),
-        symbol_lib: None,
-        footprint_lib: None,
-        model_lib: None,
+) -> BomRowReport {
+    let mut report = BomRowReport::default();
+    let component_data = match easyeda.get_component_data(&row.lcsc_id).await {
+        Ok(data) => data,
+        Err(error) => {
+            report.fail_all(&format!("获取嘉立创元件数据失败：{error}"));
+            return report;
+        }
     };
-    let manager =
-        LibraryManager::from_options(&symbol_library).map_err(|error| error.to_string())?;
-    let mut symbol = build_ki_symbol(&component_data, library, format!("{library}:{library}"))
-        .map_err(|error| format!("生成 KiCad 符号失败：{error}"))?;
-    apply_custom_parameters(&mut symbol, custom);
-    let symbol_text = SymbolExporter::new(KicadVersion::V6)
-        .export(&symbol)
-        .map_err(|error| format!("生成 KiCad 符号库失败：{error}"))?;
-    let symbol_path = schematic_dir.join(format!("{library}.kicad_sym"));
-    manager
-        .add_or_update_component(&symbol_path, library, &symbol_text, true)
-        .map_err(|error| format!("写入 {} 失败：{error}", symbol_path.display()))?;
 
-    let footprint = build_ki_footprint(&component_data, library)
-        .map_err(|error| format!("生成 KiCad 封装失败：{error}"))?;
-    let footprint_text = FootprintExporter::new()
-        .export(&footprint)
-        .map_err(|error| format!("生成 KiCad 封装库失败：{error}"))?;
-    let pretty_dir = footprint_dir.join(format!("{library}.pretty"));
-    fs::create_dir_all(&pretty_dir)
-        .map_err(|error| format!("无法创建 {}：{error}", pretty_dir.display()))?;
-    let footprint_path = pretty_dir.join(format!("{library}.kicad_mod"));
-    fs::write(&footprint_path, footprint_text)
-        .map_err(|error| format!("写入 {} 失败：{error}", footprint_path.display()))?;
-    Ok(())
+    let symbol_outcome = async {
+        let symbol_library = KicadLibraryOptions {
+            output: schematic_dir.to_path_buf(),
+            library_name: Some(library.to_string()),
+            symbol_lib: None,
+            footprint_lib: None,
+            model_lib: None,
+        };
+        let manager = match LibraryManager::from_options(&symbol_library) {
+            Ok(manager) => manager,
+            Err(error) => return ArtifactOutcome::failed(error.to_string()),
+        };
+        let mut symbol =
+            match build_ki_symbol(&component_data, library, format!("{library}:{library}")) {
+                Ok(symbol) => symbol,
+                Err(error) => {
+                    return ArtifactOutcome::failed(format!("生成 KiCad 符号失败：{error}"));
+                }
+            };
+        apply_custom_parameters(&mut symbol, custom);
+        let symbol_text = match SymbolExporter::new(KicadVersion::V6).export(&symbol) {
+            Ok(text) => text,
+            Err(error) => {
+                return ArtifactOutcome::failed(format!("生成 KiCad 符号库失败：{error}"));
+            }
+        };
+        let symbol_path = schematic_dir.join(format!("{library}.kicad_sym"));
+        match manager.add_or_update_component(&symbol_path, library, &symbol_text, true) {
+            Ok(_) => ArtifactOutcome::exported(),
+            Err(error) => {
+                ArtifactOutcome::failed(format!("写入 {} 失败：{error}", symbol_path.display()))
+            }
+        }
+    };
+    let footprint_outcome = async {
+        let footprint = match build_ki_footprint(&component_data, library) {
+            Ok(footprint) => footprint,
+            Err(error) => return ArtifactOutcome::failed(format!("生成 KiCad 封装失败：{error}")),
+        };
+        let footprint_text = match FootprintExporter::new().export(&footprint) {
+            Ok(text) => text,
+            Err(error) => {
+                return ArtifactOutcome::failed(format!("生成 KiCad 封装库失败：{error}"));
+            }
+        };
+        let pretty_dir = footprint_dir.join(format!("{library}.pretty"));
+        if let Err(error) = fs::create_dir_all(&pretty_dir) {
+            return ArtifactOutcome::failed(format!("无法创建 {}：{error}", pretty_dir.display()));
+        }
+        let footprint_path = pretty_dir.join(format!("{library}.kicad_mod"));
+        match fs::write(&footprint_path, footprint_text) {
+            Ok(()) => ArtifactOutcome::exported(),
+            Err(error) => {
+                ArtifactOutcome::failed(format!("写入 {} 失败：{error}", footprint_path.display()))
+            }
+        }
+    };
+    let (symbol_outcome, footprint_outcome) = tokio::join!(symbol_outcome, footprint_outcome);
+    report.set(BomArtifact::Schematic, symbol_outcome);
+    report.set(BomArtifact::Footprint, footprint_outcome);
+    report
 }
 
 pub fn target_label(target: &str) -> &'static str {
@@ -1068,6 +1858,11 @@ mod tests {
             split_custom_name("X2，具体参数"),
             Some(("X2".to_string(), "具体参数".to_string()))
         );
+        let full_description = "贴片IC,电压检测芯片,ME2808A22M3G,MICRONE(南京微盟)";
+        assert_eq!(
+            split_custom_name(&format!("20123923,{full_description}")),
+            Some(("20123923".to_string(), full_description.to_string()))
+        );
         assert_eq!(split_custom_name("no comma"), None);
         assert_eq!(split_custom_name(",detail"), None);
     }
@@ -1122,6 +1917,7 @@ mod tests {
         };
         let product = LcscBomProduct {
             sku: "C2040".into(),
+            product_model: "RP2040".into(),
             package: "LQFN-56(7x7)".into(),
             weight_grams: 0.18,
             datasheet_url: None,
@@ -1141,9 +1937,197 @@ mod tests {
         );
     }
 
+    #[test]
+    fn export_status_counts_only_the_three_exported_artifacts() {
+        let mut report = BomRowReport::default();
+        report.set(BomArtifact::Schematic, ArtifactOutcome::exported());
+        report.set(BomArtifact::Footprint, ArtifactOutcome::exported());
+        report.set(
+            BomArtifact::Datasheet,
+            ArtifactOutcome::failed("下载规格书失败"),
+        );
+        assert_eq!(report.statuses.exported_count(), 2);
+        assert!(!report.statuses.all_exported());
+        assert_eq!(report.statuses.datasheet, BomArtifactState::Failed);
+        assert_eq!(report.notices.len(), 1);
+        assert!(
+            report
+                .notices
+                .iter()
+                .any(|(_, text)| text.starts_with("规格书："))
+        );
+    }
+
+    #[test]
+    fn preflight_marks_export_artifacts_pending_and_3d_present_or_missing() {
+        let mut statuses = BomArtifactStatuses {
+            schematic: BomArtifactState::Checking,
+            footprint: BomArtifactState::Checking,
+            model_3d: BomArtifactState::Checking,
+            datasheet: BomArtifactState::Checking,
+        };
+        apply_preflight(
+            &mut statuses,
+            BomAvailability {
+                schematic: true,
+                footprint: false,
+                model_3d: true,
+                datasheet: true,
+            },
+            false,
+        );
+        assert_eq!(statuses.schematic, BomArtifactState::Pending);
+        assert_eq!(statuses.footprint, BomArtifactState::Missing);
+        assert_eq!(statuses.model_3d, BomArtifactState::Present);
+        assert_eq!(statuses.datasheet, BomArtifactState::Pending);
+        // Availability of the 3D model is not a completed export: it must not
+        // make the row look fully exported.
+        assert_eq!(statuses.exported_count(), 0);
+        assert!(!statuses.all_exported());
+
+        // A file already exported stays 已导出 even when the source check says
+        // unavailable later; the 3D result is still only 存在 / 缺失.
+        statuses.schematic = BomArtifactState::Exported;
+        apply_preflight(
+            &mut statuses,
+            BomAvailability {
+                schematic: false,
+                footprint: true,
+                model_3d: false,
+                datasheet: true,
+            },
+            false,
+        );
+        assert_eq!(statuses.schematic, BomArtifactState::Exported);
+        assert_eq!(statuses.footprint, BomArtifactState::Pending);
+        assert_eq!(statuses.model_3d, BomArtifactState::Missing);
+        assert_eq!(statuses.datasheet, BomArtifactState::Pending);
+        assert_eq!(statuses.exported_count(), 1);
+        assert!(!statuses.all_exported());
+
+        // A probe that finishes after an export started may fill only the 3D
+        // result ("存在" here) and must leave the real export results alone.
+        statuses.schematic = BomArtifactState::Pending;
+        statuses.footprint = BomArtifactState::Failed;
+        statuses.datasheet = BomArtifactState::Exported;
+        apply_preflight(
+            &mut statuses,
+            BomAvailability {
+                schematic: true,
+                footprint: true,
+                model_3d: true,
+                datasheet: false,
+            },
+            true,
+        );
+        assert_eq!(statuses.schematic, BomArtifactState::Pending);
+        assert_eq!(statuses.footprint, BomArtifactState::Failed);
+        assert_eq!(statuses.datasheet, BomArtifactState::Exported);
+        assert_eq!(statuses.model_3d, BomArtifactState::Present);
+        // Even a successful 3D availability result never counts as exported.
+        assert_eq!(statuses.exported_count(), 1);
+        assert!(!statuses.all_exported());
+    }
+
+    #[test]
+    fn refresh_reconciles_each_artifact_with_disk_and_uses_newest_batch() {
+        let root = std::env::temp_dir().join(format!(
+            "seex-bom-status-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let row = BomImportRow {
+            excel_row: 3,
+            hierarchy: "电源".into(),
+            lcsc_id: "C2040".into(),
+            pin_prefix: "U?".into(),
+            part_number: "RP2040".into(),
+            detail: "ARM Cortex-M0+".into(),
+        };
+        let library = row.library_name();
+        let request = BomExportRequest {
+            rows: vec![row.clone()],
+            workbook_path: "E:/bom.xlsx".into(),
+            target: "altium".into(),
+            output_dir: root.clone(),
+            schematic_stroke_color: [0, 0, 0],
+            schematic_fill_color: None,
+            remove_model_logo: true,
+            parallel: 1,
+        };
+        let key = bom_status_key(
+            &request.workbook_path,
+            &request.target,
+            &root.to_string_lossy(),
+            &row,
+        );
+        let first = create_export_batch_dir(&root).unwrap();
+        let dirs = prepare_output_dirs(&first).unwrap();
+        assert_eq!(dirs.len(), 3);
+        // Two real files, and no datasheet yet.
+        fs::write(dirs[0].1.join(format!("{library}.SchLib")), b"symbol").unwrap();
+        fs::write(dirs[1].1.join(format!("{library}.PcbLib")), b"footprint").unwrap();
+        let statuses = BomArtifactStatuses {
+            schematic: BomArtifactState::Exported,
+            footprint: BomArtifactState::Exported,
+            model_3d: BomArtifactState::Pending,
+            datasheet: BomArtifactState::Pending,
+        };
+        write_status_manifest(
+            &first,
+            &request,
+            vec![BomManifestRow {
+                key: key.clone(),
+                library: library.clone(),
+                statuses,
+            }],
+        )
+        .unwrap();
+        let saved = load_saved_bom_statuses(&root.to_string_lossy());
+        let loaded = saved[&key];
+        assert_eq!(loaded.schematic, BomArtifactState::Exported);
+        assert_eq!(loaded.footprint, BomArtifactState::Exported);
+        assert_eq!(loaded.model_3d, BomArtifactState::Pending);
+        assert_eq!(loaded.datasheet, BomArtifactState::Pending);
+
+        // Remove one artifact after the export: Refresh preview notices it.
+        fs::remove_file(dirs[1].1.join(format!("{library}.PcbLib"))).unwrap();
+        let saved = load_saved_bom_statuses(&root.to_string_lossy());
+        assert_eq!(saved[&key].footprint, BomArtifactState::Missing);
+        assert_eq!(saved[&key].schematic, BomArtifactState::Exported);
+
+        // A newer batch is the latest attempt, even if an older batch had a
+        // successful file for the same row key.
+        let second = create_export_batch_dir(&root).unwrap();
+        prepare_output_dirs(&second).unwrap();
+        let newest = BomArtifactStatuses {
+            schematic: BomArtifactState::Exported,
+            footprint: BomArtifactState::Failed,
+            model_3d: BomArtifactState::Pending,
+            datasheet: BomArtifactState::Missing,
+        };
+        write_status_manifest(
+            &second,
+            &request,
+            vec![BomManifestRow {
+                key: key.clone(),
+                library,
+                statuses: newest,
+            }],
+        )
+        .unwrap();
+        let saved = load_saved_bom_statuses(&root.to_string_lossy());
+        // The older schematic file is still in the older batch, but the
+        // newest attempt did not produce one, so it must read Missing.
+        assert_eq!(saved[&key].schematic, BomArtifactState::Missing);
+        assert_eq!(saved[&key].footprint, BomArtifactState::Failed);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires live LCSC/LCEDA network access"]
-    async fn live_altium_bom_export_creates_three_folders_for_every_row() {
+    async fn live_preflight_and_bom_export_without_3d_files() {
         let root = std::env::temp_dir().join(format!(
             "seex-bom-live-{}-{}",
             std::process::id(),
@@ -1156,7 +2140,7 @@ mod tests {
                 lcsc_id: "C2040".into(),
                 pin_prefix: "U?".into(),
                 part_number: "RP2040_MAIN".into(),
-                detail: "ARM Cortex-M0+ 32 Bit 133MHz".into(),
+                detail: "贴片IC,电压检测芯片,ME2808A22M3G,MICRONE(南京微盟)".into(),
             },
             BomImportRow {
                 excel_row: 3,
@@ -1175,7 +2159,49 @@ mod tests {
             schematic_stroke_color: [11, 56, 104],
             schematic_fill_color: Some([255, 255, 224]),
             remove_model_logo: true,
+            parallel: 2,
         };
+        let lceda = LcedaClient::new();
+        let lcsc = LcscClient::new();
+        let easyeda = EasyedaApi::new();
+        for target in ["altium", "kicad"] {
+            let availability =
+                preflight_bom_row(&request.rows[0], target, &lceda, &lcsc, &easyeda).await;
+            assert!(availability.schematic, "{target}: {availability:?}");
+            assert!(availability.footprint, "{target}: {availability:?}");
+            assert!(availability.model_3d, "{target}: {availability:?}");
+            assert!(availability.datasheet, "{target}: {availability:?}");
+        }
+        let preflight_state = Arc::new(Mutex::new(BomRunState::default()));
+        spawn_bom_preflight(
+            Arc::clone(&preflight_state),
+            request.rows.clone(),
+            request.workbook_path.clone(),
+            "altium".to_string(),
+            root.to_string_lossy().into_owned(),
+            2,
+        );
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(45);
+        while preflight_state.lock().unwrap().checking {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background preflight did not finish"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+        for row in &request.rows {
+            let key = bom_status_key(
+                &request.workbook_path,
+                "altium",
+                &root.to_string_lossy(),
+                row,
+            );
+            let statuses = preflight_state.lock().unwrap().row_statuses[&key];
+            assert_eq!(statuses.schematic, BomArtifactState::Pending);
+            assert_eq!(statuses.footprint, BomArtifactState::Pending);
+            assert_eq!(statuses.model_3d, BomArtifactState::Present);
+            assert_eq!(statuses.datasheet, BomArtifactState::Pending);
+        }
         let state = Arc::new(Mutex::new(BomRunState::default()));
         let summary = run_bom_export(&request, &state).await.unwrap();
         assert!(summary.starts_with("Status: Success"), "{summary}");
@@ -1186,7 +2212,11 @@ mod tests {
         for folder in [SCHEMATIC_FOLDER, FOOTPRINT_FOLDER, DATASHEET_FOLDER] {
             assert!(batch_dir.join(folder).is_dir(), "missing folder {folder}");
         }
-        for name in ["RP2040_MAIN_A", "RP2040_AUX_A"] {
+        assert!(!batch_dir.join("3D模型").exists());
+        for (name, row) in ["RP2040_MAIN_A", "RP2040_AUX_A"]
+            .into_iter()
+            .zip(request.rows.iter())
+        {
             let sch = batch_dir
                 .join(SCHEMATIC_FOLDER)
                 .join(format!("{name}.SchLib"));
@@ -1196,7 +2226,35 @@ mod tests {
             let pdf = batch_dir.join(DATASHEET_FOLDER).join(format!("{name}.pdf"));
             assert!(sch.metadata().unwrap().len() > 1000, "small {sch:?}");
             assert!(pcb.metadata().unwrap().len() > 1000, "small {pcb:?}");
+            let pcb_records = crate::altium::merge::read_pcblib_records(&pcb).unwrap();
+            assert!(
+                !pcb_records.models.is_empty(),
+                "{pcb:?} must embed its 3D model inside the Altium footprint library"
+            );
             assert!(pdf.metadata().unwrap().len() > 1000, "small {pdf:?}");
+            let sch_data = fs::read(&sch).unwrap();
+            let contains = |needle: &[u8]| {
+                sch_data
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+            };
+            assert!(contains(b"LIBREFERENCE=RP2040"));
+            assert!(contains(b"DESIGNITEMID=RP2040"));
+            assert!(
+                contains(row.detail.as_bytes()),
+                "the complete text after 料号, must be written into the 物料描述 parameter"
+            );
+            assert!(!contains(format!("LIBREFERENCE={name}").as_bytes()));
+            let status_key = bom_status_key(
+                &request.workbook_path,
+                &request.target,
+                &root.to_string_lossy(),
+                row,
+            );
+            let status = state.lock().unwrap().row_statuses[&status_key];
+            assert!(status.all_exported(), "{status:?}");
+            let reloaded = load_saved_bom_statuses(&root.to_string_lossy());
+            assert_eq!(reloaded.get(&status_key), Some(&status));
         }
         fs::remove_dir_all(root).unwrap();
 
@@ -1228,6 +2286,7 @@ mod tests {
                     .join(format!("{name}.kicad_mod"))
                     .is_file()
             );
+            assert!(!kicad_batch_dir.join("3D模型").exists());
             assert!(
                 kicad_batch_dir
                     .join(DATASHEET_FOLDER)

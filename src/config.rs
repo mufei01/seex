@@ -7,6 +7,10 @@ use crate::custom_params::CustomSchParams;
 use crate::ibom::WaveBomOptions;
 
 const CONFIG_FILENAME: &str = "export_config.json";
+/// Written by the Windows installer before its first launch. It is only a
+/// fallback while no user configuration exists, so changing the language in
+/// the app always wins afterwards.
+const INSTALL_LANGUAGE_FILENAME: &str = "install_language.txt";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -204,6 +208,13 @@ impl AppConfig {
         });
         match content {
             Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut config = Self::default();
+                if let Some(language) = installer_language(path) {
+                    config.ui_language = language;
+                }
+                config
+            }
             Err(_) => Self::default(),
         }
     }
@@ -216,6 +227,25 @@ impl AppConfig {
         if let Ok(content) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, content);
         }
+    }
+}
+
+/// Reads the language chosen on the installer's language page. Inno Setup
+/// writes the app's language id (`chinese` / `english`) beside the config
+/// file; accepting the installer's own `chinesesimplified` id as well keeps
+/// the hand-off tolerant of older packs.
+fn installer_language(config_path: &Path) -> Option<String> {
+    let directory = config_path.parent()?;
+    let content = fs::read_to_string(directory.join(INSTALL_LANGUAGE_FILENAME)).ok()?;
+    match content
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "chinese" | "chinesesimplified" | "zh" | "zh-cn" => Some("chinese".to_string()),
+        "english" | "en" => Some("english".to_string()),
+        _ => None,
     }
 }
 
@@ -274,6 +304,46 @@ mod tests {
             AppConfig::default().ui_language
         );
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_install_follows_the_installer_language_but_saved_settings_win() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "seex-install-language-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join(CONFIG_FILENAME);
+        let legacy = dir.join("legacy.json");
+        fs::write(dir.join(INSTALL_LANGUAGE_FILENAME), "chinese").unwrap();
+
+        assert_eq!(
+            AppConfig::load_from_paths(&current, Some(&legacy)).ui_language,
+            "chinese"
+        );
+        // Once the app has saved a choice, the installer hint must not
+        // override it on later launches.
+        fs::write(&current, r#"{"ui_language":"english"}"#).unwrap();
+        assert_eq!(
+            AppConfig::load_from_paths(&current, Some(&legacy)).ui_language,
+            "english"
+        );
+        fs::remove_file(&current).unwrap();
+        fs::write(dir.join(INSTALL_LANGUAGE_FILENAME), "chinesesimplified").unwrap();
+        assert_eq!(
+            AppConfig::load_from_paths(&current, Some(&legacy)).ui_language,
+            "chinese"
+        );
+        fs::remove_file(dir.join(INSTALL_LANGUAGE_FILENAME)).unwrap();
+        assert_eq!(
+            AppConfig::load_from_paths(&current, Some(&legacy)).ui_language,
+            AppConfig::default().ui_language
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -110,45 +110,18 @@ jobs:
 
           if ('${{ matrix.target }}' -eq 'x86_64-pc-windows-msvc') {
             $setupBase = "$name-setup"
-            $iss = "$setupBase.iss"
             $icon = (Get-ChildItem "target\${{ matrix.target }}\release\build\seex-*\out\seex.ico" | Select-Object -First 1).FullName
-            @(
-              '[Setup]'
-              'AppId={{A5AE338A-F870-4DB2-98A1-03C7B012A699}'
-              'AppName=seex'
-              "AppVersion=$version"
-              "AppVerName=seex $version"
-              'AppPublisher=kurveno'
-              'AppPublisherURL=https://github.com/kurveno/seex'
-              'AppSupportURL=https://github.com/kurveno/seex'
-              'AppUpdatesURL=https://github.com/kurveno/seex/releases'
-              'ArchitecturesAllowed=x64'
-              'ArchitecturesInstallIn64BitMode=x64'
-              'DefaultDirName={autopf}\seex'
-              'DefaultGroupName=seex'
-              'DisableProgramGroupPage=yes'
-              'OutputDir=.'
-              "OutputBaseFilename=$setupBase"
-              "SetupIconFile=$icon"
-              "UninstallDisplayName=seex $version"
-              'Compression=lzma'
-              'SolidCompression=yes'
-              'UninstallDisplayIcon={app}\seex.exe'
-              ''
-              '[Files]'
-              "Source: `"$bin`"; DestDir: `"{app}`"; Flags: ignoreversion"
-              ''
-              '[Icons]'
-              'Name: "{group}\seex"; Filename: "{app}\seex.exe"'
-              'Name: "{autodesktop}\seex"; Filename: "{app}\seex.exe"; Tasks: desktopicon'
-              ''
-              '[Tasks]'
-              'Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked'
-              ''
-              '[Run]'
-              'Filename: "{app}\seex.exe"; Description: "Launch seex"; Flags: nowait postinstall skipifsilent'
-            ) | Set-Content -Path $iss -Encoding UTF8
-            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" $iss
+            $iss = Join-Path (Get-Location) 'installer\seex.iss'
+            $sourceExe = (Resolve-Path $bin).Path
+            # Use the tracked installer script so the packaged setup includes
+            # the language chooser and the fresh-install language hand-off.
+            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+              "/DAppVersion=$version" `
+              "/DSourceExe=$sourceExe" `
+              "/DSetupIcon=$icon" `
+              "/DOutputDir=$((Get-Location).Path)" `
+              $iss
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $assets.Add("$setupBase.exe")
           }
 

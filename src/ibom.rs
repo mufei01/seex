@@ -2238,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_selection_is_click_driven_sticky_and_frames_the_selection() {
+    fn viewer_selection_is_click_driven_sticky_and_does_not_zoom() {
         let (pcbdata, _, _) = build_pcbdata(
             &ParsedBoard::default(),
             "selection",
@@ -2254,11 +2254,14 @@ mod tests {
         assert!(!html.contains("handleHoverMove"));
         assert!(!html.contains("setHoveredNet"));
         assert!(!html.contains("clearPointerHighlight"));
-        // Selecting a row or net frames it automatically, and clearing the
-        // selection resets both board views to the full board.
-        assert!(html.contains("function fitViewToSelection()"));
-        assert!(html.contains("fitViewToSelection();"));
-        assert!(html.contains("function resetAllTransforms()"));
+        // Selecting a row or net only updates the highlight; it must not
+        // change the board's zoom or pan, and clearing the selection must not
+        // reset the view. Manual right-click zoom reset remains available.
+        assert!(!html.contains("fitViewToSelection"));
+        assert!(!html.contains("resetAllTransforms"));
+        assert!(!html.contains("FIT_VIEW_MARGIN"));
+        assert!(!html.contains("MAX_FIT_VIEW_ZOOM"));
+        assert!(html.contains("function resetTransform(layerdict)"));
         assert!(html.contains("input.onclick = function(event) { event.stopPropagation(); };"));
     }
 

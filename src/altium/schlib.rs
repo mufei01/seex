@@ -2141,6 +2141,15 @@ mod tests {
     }
 
     #[test]
+    fn design_item_id_and_library_reference_use_the_lcsc_product_model() {
+        let component = build_component_from_payload(&sample_payload(), "ME2808A22M3G").unwrap();
+        assert_eq!(component.schlib_name(), "ME2808A22M3G");
+        let data = String::from_utf8_lossy(&component.schlib_data_bytes()).into_owned();
+        assert!(data.contains("|LIBREFERENCE=ME2808A22M3G|"));
+        assert!(data.contains("|DESIGNITEMID=ME2808A22M3G|"));
+    }
+
+    #[test]
     fn writes_metadata_records_into_schlib() {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

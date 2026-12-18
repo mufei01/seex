@@ -41,7 +41,9 @@ const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 pub enum Page {
     Monitor,
     Export,
-    /// BOM workbook import: several parts, five fixed parameters, three folders.
+    /// BOM workbook import: several parts, five fixed parameters and three
+    /// exported folders (schematic, footprint, datasheet). 3D availability is
+    /// shown in the preview and embedded in Altium PcbLib.
     BomExport,
     /// Standalone PCB → Interactive HTML BOM / soldering map.
     WaveBom,
