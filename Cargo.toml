@@ -1,6 +1,6 @@
 [package]
 name = "seex"
-version = "7.3.1"
+version = "7.4.0"
 edition = "2024"
 description = "A clipboard event tracker and EDA library exporter."
 license-file = "LICENSE"
