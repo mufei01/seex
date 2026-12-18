@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::custom_params::CustomSchParams;
 use crate::extract::extract_lcsc_ids;
+use crate::ibom::WaveBomOptions;
 
 pub type ExportProgressCallback = Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
 
@@ -98,6 +99,8 @@ pub struct MonitorState {
     /// Standalone soldering-map page: PCB file and output folder.
     pub wave_pcb_path: String,
     pub wave_output_path: String,
+    /// Defaults for the standalone soldering-map generator.
+    pub wave_bom: WaveBomOptions,
     pub matched_save_path: String,
     pub bom_language: String,
     /// Folder the Models page saves downloaded STEP models into.
@@ -151,6 +154,7 @@ impl MonitorState {
             bom_output_path: "bom_export".to_string(),
             wave_pcb_path: String::new(),
             wave_output_path: "soldering_map".to_string(),
+            wave_bom: WaveBomOptions::default(),
             matched_save_path: default_save_path("matched.csv"),
             bom_language: "chinese".to_string(),
             model_download_path: default_save_path("models"),

@@ -412,7 +412,7 @@ function overwriteSettings(newSettings) {
   setHighlightPin1(settings.highlightpin1);
   document.getElementById("highlightpin1Checkbox").checked = settings.highlightpin1;
   writeStorage("boardRotation", settings.boardRotation);
-  document.getElementById("boardRotation").value = settings.boardRotation / 5;
+  document.getElementById("boardRotation").value = settings.boardRotation;
   document.getElementById("rotationDegree").textContent = settings.boardRotation;
   initDone = true;
   prepCheckboxes();
@@ -538,11 +538,11 @@ function initDefaults() {
   initBooleanSetting("highlightpin1", config.highlight_pin1, "highlightpin1Checkbox", setHighlightPin1);
   settings.boardRotation = readStorage("boardRotation");
   if (settings.boardRotation === null) {
-    settings.boardRotation = config.board_rotation * 5;
+    settings.boardRotation = config.board_rotation;
   } else {
     settings.boardRotation = parseInt(settings.boardRotation);
   }
-  document.getElementById("boardRotation").value = settings.boardRotation / 5;
+  document.getElementById("boardRotation").value = settings.boardRotation;
   document.getElementById("rotationDegree").textContent = settings.boardRotation;
 }
 

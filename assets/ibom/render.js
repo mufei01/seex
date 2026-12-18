@@ -1014,7 +1014,11 @@ function setRedrawOnDrag(value) {
 }
 
 function setBoardRotation(value) {
-  settings.boardRotation = value * 5;
+  // The slider and the stored viewer setting are both in degrees. The
+  // generator's `config.board_rotation` is in degrees too; do not multiply it
+  // by the old slider step here or a configured angle would rotate five times
+  // as far as the number shown beside the slider.
+  settings.boardRotation = value;
   writeStorage("boardRotation", settings.boardRotation);
   document.getElementById("rotationDegree").textContent = settings.boardRotation;
   resizeAll();

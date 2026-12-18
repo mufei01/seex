@@ -159,6 +159,62 @@ pub fn selectable(
         .on_click(on_click)
 }
 
+/// A square tick box with a label, for the dense option grids of the
+/// soldering-map settings. A disabled option renders faded and ignores clicks:
+/// the reference dialog greys out the choices its Altium script does not
+/// support, and the same hint is useful here for the hatched-pour option.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let marker = if checked { "\u{2713}" } else { "" };
+    let element = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(30.0))
+        .text_size(px(18.0))
+        .text_color(theme::text_color())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .bg(if checked {
+                    theme::primary()
+                } else {
+                    theme::field_bg()
+                })
+                .border(px(theme::BORDER_SM))
+                .border_color(if checked {
+                    theme::primary()
+                } else {
+                    theme::border()
+                })
+                .text_size(px(15.0))
+                .text_color(theme::white())
+                .child(marker),
+        )
+        .child(label.into());
+    if enabled {
+        element
+            .cursor_pointer()
+            .hover(|style| style.text_color(theme::primary()))
+            .on_click(on_click)
+    } else {
+        element.opacity(0.45)
+    }
+}
+
 /// A button that fills its share of a row, for the theme-preset grid.
 pub fn theme_button(
     id: impl Into<ElementId>,

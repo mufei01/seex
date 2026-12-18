@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::custom_params::CustomSchParams;
+use crate::ibom::WaveBomOptions;
 
 const CONFIG_FILENAME: &str = "export_config.json";
 
@@ -112,6 +113,11 @@ pub struct ExportConfig {
     pub wave_pcb_path: String,
     #[serde(default = "default_wave_output_path")]
     pub wave_output_path: String,
+    /// Soldering-map defaults, mirroring the reference dialog's General and
+    /// HTML-defaults tabs. Older config files without it get the defaults that
+    /// preserve the exporter's previous behaviour.
+    #[serde(default)]
+    pub wave_bom: WaveBomOptions,
 }
 
 fn default_bom_target() -> String {
@@ -162,6 +168,7 @@ impl Default for ExportConfig {
             bom_output_path: default_bom_output_path(),
             wave_pcb_path: String::new(),
             wave_output_path: default_wave_output_path(),
+            wave_bom: WaveBomOptions::default(),
         }
     }
 }
@@ -300,5 +307,36 @@ mod tests {
 
         let config: AppConfig = serde_json::from_str(r#"{"update_source":"mirror"}"#).unwrap();
         assert_eq!(config.update_source, "mirror");
+    }
+
+    #[test]
+    fn soldering_map_options_survive_a_round_trip_and_old_configs_get_defaults() {
+        let legacy: ExportConfig =
+            serde_json::from_str(r#"{"wave_pcb_path":"D:/demo.PcbDoc"}"#).unwrap();
+        assert_eq!(legacy.wave_bom, WaveBomOptions::default());
+
+        let mut export = ExportConfig::default();
+        export.wave_bom.include_tracks_polygons = false;
+        export.wave_bom.include_vias = false;
+        export.wave_bom.include_nets = false;
+        export.wave_bom.blacklist_th = true;
+        export.wave_bom.outline_mechanical1 = true;
+        export.wave_bom.dark_mode = true;
+        export.wave_bom.show_fabrication = true;
+        export.wave_bom.show_pads = false;
+        export.wave_bom.highlight_pin1 = true;
+        export.wave_bom.redraw_on_drag = false;
+        export.wave_bom.board_rotation = -90;
+        export.wave_bom.checkboxes = "Soldered,Checked".to_string();
+        export.wave_bom.bom_view = "bom-only".to_string();
+        export.wave_bom.layer_view = "F".to_string();
+        export.wave_bom.open_browser = true;
+        export.wave_bom.open_explorer = true;
+        let json = serde_json::to_string(&export).unwrap();
+        let restored: ExportConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.wave_bom, export.wave_bom);
+        assert!(restored.wave_bom.open_browser);
+        assert!(!restored.wave_bom.include_tracks_polygons);
+        assert_eq!(restored.wave_bom.board_rotation, -90);
     }
 }

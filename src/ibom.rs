@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cfb::CompoundFile;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::util::sanitize_filename;
@@ -30,7 +31,124 @@ const LAYER_BOTTOM: u8 = 32;
 const LAYER_TOP_OVERLAY: u8 = 33;
 const LAYER_BOTTOM_OVERLAY: u8 = 34;
 const LAYER_KEEP_OUT: u8 = 56;
+const LAYER_MECHANICAL_1: u8 = 57;
 const LAYER_MULTI: u8 = 74;
+
+/// Settings for the standalone soldering-map generator.
+///
+/// The fields mirror the General and HTML-defaults tabs of the
+/// InteractiveHtmlBomForAD dialog. They are persisted in the application
+/// config, so a generated map keeps the defaults picked here until the browser
+/// user changes the view controls inside the HTML page itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaveBomOptions {
+    // General tab: additional PCB data.
+    pub include_tracks_polygons: bool,
+    pub include_vias: bool,
+    pub include_nets: bool,
+    // General tab: component blacklist.
+    pub blacklist_dnp: bool,
+    pub blacklist_one_pad: bool,
+    pub blacklist_th: bool,
+    // General tab: outline layer (`true` = Mechanical 1, `false` = Keep-Out).
+    pub outline_mechanical1: bool,
+    // HTML defaults tab.
+    pub dark_mode: bool,
+    pub show_pads: bool,
+    pub show_fabrication: bool,
+    pub show_silkscreen: bool,
+    pub highlight_pin1: bool,
+    pub redraw_on_drag: bool,
+    /// Initial board rotation in degrees, -180..=180.
+    pub board_rotation: i32,
+    /// Comma-separated names of the BOM check-off columns.
+    pub checkboxes: String,
+    /// `bom-only`, `left-right` or `top-bottom`.
+    pub bom_view: String,
+    /// `F`, `FB` or `B`.
+    pub layer_view: String,
+    // What to launch after a successful export.
+    pub open_browser: bool,
+    pub open_explorer: bool,
+}
+
+impl Default for WaveBomOptions {
+    fn default() -> Self {
+        Self {
+            // Keep the exporter's original output: tracks, zones, vias and net
+            // names were always included before these options existed.
+            include_tracks_polygons: true,
+            include_vias: true,
+            include_nets: true,
+            blacklist_dnp: true,
+            blacklist_one_pad: true,
+            blacklist_th: false,
+            outline_mechanical1: false,
+            // The viewer defaults the exporter has always written.
+            dark_mode: false,
+            show_pads: true,
+            show_fabrication: false,
+            show_silkscreen: true,
+            highlight_pin1: false,
+            redraw_on_drag: true,
+            board_rotation: 0,
+            checkboxes: "Sourced,Placed".to_string(),
+            bom_view: "left-right".to_string(),
+            layer_view: "FB".to_string(),
+            // Never launch an external application without the user opting in.
+            open_browser: false,
+            open_explorer: false,
+        }
+    }
+}
+
+impl WaveBomOptions {
+    /// A copy with every value clamped or folded back to one the viewer
+    /// understands. Config files are user-editable text, so bad stored values
+    /// must never leak into the generated JavaScript.
+    pub fn normalized(&self) -> Self {
+        let mut options = self.clone();
+        options.board_rotation = options.board_rotation.clamp(-180, 180);
+        options.bom_view = options.normalized_bom_view().to_string();
+        options.layer_view = options.normalized_layer_view().to_string();
+        options.checkboxes = options.normalized_checkboxes();
+        options
+    }
+
+    pub fn normalized_bom_view(&self) -> &'static str {
+        match self.bom_view.trim().to_ascii_lowercase().as_str() {
+            "bom-only" => "bom-only",
+            "top-bottom" => "top-bottom",
+            _ => "left-right",
+        }
+    }
+
+    pub fn normalized_layer_view(&self) -> &'static str {
+        match self.layer_view.trim().to_ascii_uppercase().as_str() {
+            "F" => "F",
+            "B" => "B",
+            _ => "FB",
+        }
+    }
+
+    pub fn normalized_checkboxes(&self) -> String {
+        self.checkboxes
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub fn outline_layer(&self) -> u8 {
+        if self.outline_mechanical1 {
+            LAYER_MECHANICAL_1
+        } else {
+            LAYER_KEEP_OUT
+        }
+    }
+}
 
 const I18N_HTML: &str = include_str!("../assets/ibom/ibom.html");
 const I18N_CSS: &str = include_str!("../assets/ibom/ibom.css");
@@ -182,6 +300,7 @@ struct OutlineVertex {
 struct ParsedBoard {
     components: Vec<PcbComponent>,
     pads: Vec<PcbPad>,
+    vias: Vec<PcbPad>,
     tracks: Vec<PcbTrack>,
     arcs: Vec<PcbArc>,
     fills: Vec<PcbFill>,
@@ -218,6 +337,7 @@ pub fn spawn_ibom_generation(
     state: Arc<Mutex<IbomRunState>>,
     pcb_path: PathBuf,
     output_dir: PathBuf,
+    options: WaveBomOptions,
 ) {
     if let Ok(mut run) = state.lock() {
         if run.running {
@@ -230,7 +350,20 @@ pub fn spawn_ibom_generation(
         };
     }
     std::thread::spawn(move || {
-        let result = generate_interactive_bom(&pcb_path, &output_dir);
+        let result = generate_interactive_bom(&pcb_path, &output_dir, &options);
+        if let Ok(generated) = &result {
+            // These two general-tab options in the reference dialog open the
+            // result in the default browser and in the file manager. They run
+            // only after a successful export and only when explicitly enabled.
+            if options.open_browser {
+                let _ = crate::ui::files::open_file(&generated.html_path);
+            }
+            if options.open_explorer
+                && let Some(folder) = generated.html_path.parent()
+            {
+                let _ = crate::ui::files::open_folder(&folder.to_string_lossy());
+            }
+        }
         if let Ok(mut run) = state.lock() {
             run.running = false;
             match result {
@@ -288,7 +421,11 @@ fn create_wave_batch_dir(output_dir: &Path, title: &str) -> Result<PathBuf, Stri
     Err("无法创建本次导出文件夹：同一秒内已有过多同名目录".to_string())
 }
 
-pub fn generate_interactive_bom(pcb_path: &Path, output_dir: &Path) -> Result<IbomResult, String> {
+pub fn generate_interactive_bom(
+    pcb_path: &Path,
+    output_dir: &Path,
+    options: &WaveBomOptions,
+) -> Result<IbomResult, String> {
     if !pcb_path.is_file() {
         return Err(format!("PCB 文件不存在：{}", pcb_path.display()));
     }
@@ -305,8 +442,9 @@ pub fn generate_interactive_bom(pcb_path: &Path, output_dir: &Path) -> Result<Ib
         .filter(|stem| !stem.trim().is_empty())
         .unwrap_or("PCB")
         .to_string();
-    let (pcbdata, groups, skipped) = build_pcbdata(&board, &title);
-    let html = render_html(&pcbdata)?;
+    let options = options.normalized();
+    let (pcbdata, groups, skipped) = build_pcbdata(&board, &title, &options);
+    let html = render_html(&pcbdata, &options)?;
     let batch_dir = create_wave_batch_dir(output_dir, &title)?;
     let html_path = batch_dir.join(format!("{}_焊接图.html", sanitize_filename(&title)));
     fs::write(&html_path, html)
@@ -324,7 +462,7 @@ pub fn generate_interactive_bom(pcb_path: &Path, output_dir: &Path) -> Result<Ib
     })
 }
 
-pub fn render_html(pcbdata: &Value) -> Result<String, String> {
+pub fn render_html(pcbdata: &Value, options: &WaveBomOptions) -> Result<String, String> {
     let pcbdata_json = serde_json::to_string(pcbdata)
         .map_err(|error| format!("无法序列化焊接图数据：{error}"))?
         .replace('<', "\\u003c");
@@ -333,17 +471,17 @@ pub fn render_html(pcbdata: &Value) -> Result<String, String> {
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
     let config = json!({
-        "redraw_on_drag": true,
-        "bom_view": "left-right",
-        "layer_view": "FB",
-        "show_silkscreen": true,
-        "checkboxes": "Sourced,Placed",
-        "dark_mode": false,
-        "highlight_pin1": false,
-        "show_pads": true,
-        "show_fabrication": false,
+        "redraw_on_drag": options.redraw_on_drag,
+        "bom_view": options.normalized_bom_view(),
+        "layer_view": options.normalized_layer_view(),
+        "show_silkscreen": options.show_silkscreen,
+        "checkboxes": options.normalized_checkboxes(),
+        "dark_mode": options.dark_mode,
+        "highlight_pin1": options.highlight_pin1,
+        "show_pads": options.show_pads,
+        "show_fabrication": options.show_fabrication,
         "extra_fields": [],
-        "board_rotation": 0,
+        "board_rotation": options.board_rotation.clamp(-180, 180),
         "settings_version": stamp.to_string()
     });
     let config_js = format!("var config = {config};");
@@ -942,10 +1080,8 @@ fn parse_pcbdoc_bytes(bytes: &[u8]) -> Result<ParsedBoard, String> {
     let board = read_section_data(&mut compound, "Board")
         .ok_or_else(|| "缺少 Board6 数据，可能不是 Altium PCB 文件".to_string())?;
     let components = read_section_data(&mut compound, "Components").unwrap_or(board.clone());
-    let mut pads = parse_pads(&read_section_data(&mut compound, "Pads").unwrap_or_default());
-    pads.extend(parse_vias(
-        &read_section_data(&mut compound, "Vias").unwrap_or_default(),
-    ));
+    let pads = parse_pads(&read_section_data(&mut compound, "Pads").unwrap_or_default());
+    let vias = parse_vias(&read_section_data(&mut compound, "Vias").unwrap_or_default());
     let tracks = read_section_data(&mut compound, "Tracks").unwrap_or_default();
     let arcs = read_section_data(&mut compound, "Arcs").unwrap_or_default();
     let fills = read_section_data(&mut compound, "Fills").unwrap_or_default();
@@ -961,6 +1097,7 @@ fn parse_pcbdoc_bytes(bytes: &[u8]) -> Result<ParsedBoard, String> {
     Ok(ParsedBoard {
         components: parse_components(&components),
         pads,
+        vias,
         tracks: parse_tracks(&tracks),
         arcs: parse_arcs(&arcs),
         fills: parse_fills(&fills),
@@ -1187,6 +1324,7 @@ fn resolved_net_names(board: &ParsedBoard) -> Vec<String> {
         .iter()
         .map(|track| track.net)
         .chain(board.pads.iter().map(|pad| pad.net))
+        .chain(board.vias.iter().map(|via| via.net))
         .chain(board.fills.iter().map(|fill| fill.net))
         .chain(board.polygons.iter().map(|polygon| polygon.net))
         .chain(board.regions.iter().map(|region| region.net))
@@ -1203,7 +1341,11 @@ fn resolved_net_names(board: &ParsedBoard) -> Vec<String> {
     nets
 }
 
-fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
+fn build_pcbdata(
+    board: &ParsedBoard,
+    title: &str,
+    options: &WaveBomOptions,
+) -> (Value, usize, usize) {
     let nets = resolved_net_names(board);
     let mut pads_by_component: HashMap<u16, Vec<&PcbPad>> = HashMap::new();
     let mut free_pads = Vec::new();
@@ -1220,6 +1362,9 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
                 .push(pad);
         }
     }
+    if options.include_vias {
+        free_pads.extend(board.vias.iter());
+    }
 
     let mut footprints = Vec::new();
     let mut skipped = Vec::new();
@@ -1230,9 +1375,16 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
             .get(&component_index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let pad_net = |pad: &PcbPad| {
+            if options.include_nets {
+                net_name(&nets, pad.net)
+            } else {
+                None
+            }
+        };
         let pad_values: Vec<Value> = pads
             .iter()
-            .filter_map(|pad| pad_json(pad, net_name(&nets, pad.net)))
+            .filter_map(|pad| pad_json(pad, pad_net(pad)))
             .collect();
         let bounds = pad_bounds(pads).unwrap_or_else(|| {
             let cx = component.x_mm;
@@ -1246,19 +1398,24 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
             bbox: bounds,
             pads: pad_values,
         };
-        // One-pad parts are normally test points/fiducials and DNP/`~` parts are
-        // intentionally unpopulated. They stay drawable and highlighted but are
-        // left out of the BOM and the placement statistics.
-        let dnp =
-            footprint.refdes.is_empty() || component.comment == "DNP" || component.comment == "~";
+        // The blacklist mirrors the reference dialog's General tab. A skipped
+        // part stays drawable and highlighted on the board, but is left out of
+        // the BOM tables and the placement statistics.
+        let dnp = footprint.refdes.is_empty() || matches!(component.comment.trim(), "DNP" | "~");
         let single_pad = footprint.pads.len() <= 1;
-        if dnp || single_pad {
+        // Altium pads that span the whole board (Multi Layer) are the
+        // through-hole pins; a footprint with any of them is a TH component.
+        let through_hole = pads.iter().any(|pad| pad.layer == LAYER_MULTI);
+        let skip = (options.blacklist_dnp && dnp)
+            || (options.blacklist_one_pad && single_pad)
+            || (options.blacklist_th && through_hole);
+        if skip {
             skipped.push(index);
         }
         let _ = &mut footprint;
         footprints.push(footprint);
 
-        if !dnp && !single_pad {
+        if !skip {
             let value = if component.comment.trim().is_empty() {
                 component.pattern.clone()
             } else {
@@ -1286,7 +1443,16 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
     if !free_pads.is_empty() {
         let values: Vec<Value> = free_pads
             .iter()
-            .filter_map(|pad| pad_json(pad, net_name(&nets, pad.net)))
+            .filter_map(|pad| {
+                pad_json(
+                    pad,
+                    if options.include_nets {
+                        net_name(&nets, pad.net)
+                    } else {
+                        None
+                    },
+                )
+            })
             .collect();
         if !values.is_empty() {
             let bounds = pad_bounds(&free_pads).unwrap_or((0.0, 0.0, 0.0, 0.0));
@@ -1352,7 +1518,38 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         .collect();
 
     let mut edges = Vec::new();
-    if board.outline.len() >= 2 {
+    // The General tab's "PCB outline layer": draw the board outline from the
+    // selected layer's tracks and arcs. `Board6` is the fallback for boards
+    // whose outline is only stored as the board shape rather than as layer
+    // primitives.
+    let outline_layer = options.outline_layer();
+    for track in &board.tracks {
+        if track.layer != outline_layer || track.polygon != NONE {
+            continue;
+        }
+        edges.push(json!({
+            "type": "segment",
+            "start": screen(track.start[0], track.start[1]),
+            "end": screen(track.end[0], track.end[1]),
+            "width": round3(track.width.max(0.05)),
+            "layer": outline_layer
+        }));
+    }
+    for arc in &board.arcs {
+        if arc.layer != outline_layer || arc.polygon != NONE {
+            continue;
+        }
+        edges.push(json!({
+            "type": "arc",
+            "start": screen(arc.center[0], arc.center[1]),
+            "radius": round3(arc.radius),
+            "startangle": round3(-arc.end_angle),
+            "endangle": round3(-arc.start_angle),
+            "width": round3(arc.width.max(0.05)),
+            "layer": outline_layer
+        }));
+    }
+    if edges.is_empty() && board.outline.len() >= 2 {
         let count = board.outline.len();
         for index in 0..count {
             let start = &board.outline[index];
@@ -1365,38 +1562,7 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
                 "start": screen(start.x_mm, start.y_mm),
                 "end": screen(end.x_mm, end.y_mm),
                 "width": 0.2,
-                "layer": LAYER_KEEP_OUT
-            }));
-        }
-    }
-    let outline_layer = choose_outline_layer(board);
-    if edges.is_empty()
-        && let Some(layer) = outline_layer
-    {
-        for track in &board.tracks {
-            if track.layer != layer || track.polygon != NONE {
-                continue;
-            }
-            edges.push(json!({
-                "type": "segment",
-                "start": screen(track.start[0], track.start[1]),
-                "end": screen(track.end[0], track.end[1]),
-                "width": round3(track.width.max(0.05)),
-                "layer": layer
-            }));
-        }
-        for arc in &board.arcs {
-            if arc.layer != layer || arc.polygon != NONE {
-                continue;
-            }
-            edges.push(json!({
-                "type": "arc",
-                "start": screen(arc.center[0], arc.center[1]),
-                "radius": round3(arc.radius),
-                "startangle": round3(-arc.end_angle),
-                "endangle": round3(-arc.start_angle),
-                "width": round3(arc.width.max(0.05)),
-                "layer": layer
+                "layer": outline_layer
             }));
         }
     }
@@ -1434,7 +1600,11 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         if track.polygon != NONE {
             continue;
         }
-        let net = net_name(&nets, track.net);
+        let net = if options.include_nets {
+            net_name(&nets, track.net)
+        } else {
+            None
+        };
         let item = json!({
             "type": "segment",
             "start": screen(track.start[0], track.start[1]),
@@ -1453,7 +1623,11 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
     let mut zones_back = Vec::new();
     for fill in &board.fills {
         let svgpath = fill_svgpath(fill);
-        let net = net_name(&nets, fill.net);
+        let net = if options.include_nets {
+            net_name(&nets, fill.net)
+        } else {
+            None
+        };
         match fill.layer {
             LAYER_TOP => zones_front.push(json!({
                 "type": "polygon",
@@ -1530,7 +1704,11 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
             "type": "polygon",
             "polygons": polygons,
             "fillrule": "evenodd",
-            "net": net_name(&nets, net_id),
+            "net": if options.include_nets {
+                net_name(&nets, net_id)
+            } else {
+                None
+            },
             "layer": layer
         });
         if layer == LAYER_TOP {
@@ -1540,7 +1718,7 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         }
     }
 
-    let data = json!({
+    let mut data = json!({
         "metadata": {
             "title": title,
             "revision": "",
@@ -1552,9 +1730,6 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         "footprints": footprints_json,
         "silkscreen": {"F": silkscreen_front, "B": silkscreen_back},
         "fabrication": {"F": [], "B": []},
-        "tracks": {"F": copper_tracks_front, "B": copper_tracks_back},
-        "zones": {"F": zones_front, "B": zones_back},
-        "nets": nets,
         // No text primitives are emitted, but the viewer expects the key.
         "font_data": {" ": {"w": 1.0, "l": []}},
         "bom": {
@@ -1566,24 +1741,19 @@ fn build_pcbdata(board: &ParsedBoard, title: &str) -> (Value, usize, usize) {
         },
         "ibom_version": "v2.3"
     });
+    // The reference fork omits the tracks and zones keys entirely when
+    // "Include tracks/solid polygons" is off; the viewer hides its track and
+    // pour visibility checkboxes based on that presence test.
+    if options.include_tracks_polygons {
+        data["tracks"] = json!({"F": copper_tracks_front, "B": copper_tracks_back});
+        data["zones"] = json!({"F": zones_front, "B": zones_back});
+    }
+    if options.include_nets {
+        data["nets"] = json!(nets);
+    }
     let group_count = groups.len();
     let skipped_count = skipped.len();
     (data, group_count, skipped_count)
-}
-
-fn choose_outline_layer(board: &ParsedBoard) -> Option<u8> {
-    let count = |layer: u8| {
-        board
-            .tracks
-            .iter()
-            .filter(|track| track.layer == layer)
-            .count()
-            + board.arcs.iter().filter(|arc| arc.layer == layer).count()
-    };
-    if count(LAYER_KEEP_OUT) > 1 {
-        return Some(LAYER_KEEP_OUT);
-    }
-    None
 }
 
 fn trim_bounds(mut bounds: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
@@ -1662,6 +1832,53 @@ mod tests {
         bytes.extend_from_slice(text.as_bytes());
         bytes.push(0);
         bytes
+    }
+
+    fn test_pad(name: &str, layer: u8, net: u16, component: u16, x_mm: f64, y_mm: f64) -> PcbPad {
+        PcbPad {
+            name: name.to_string(),
+            layer,
+            net,
+            component,
+            x_mm,
+            y_mm,
+            top_x: 1.0,
+            top_y: 0.5,
+            bottom_x: 1.0,
+            bottom_y: 0.5,
+            hole: 0.0,
+            top_shape: 1,
+            bottom_shape: 1,
+            rotation: 0.0,
+        }
+    }
+
+    fn test_component(refdes: &str, pattern: &str, comment: &str) -> PcbComponent {
+        PcbComponent {
+            refdes: refdes.to_string(),
+            pattern: pattern.to_string(),
+            comment: comment.to_string(),
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation: 0.0,
+            bottom: false,
+        }
+    }
+
+    /// Reads back the `var config = {...};` object `render_html` embeds.
+    fn html_config(html: &str) -> Value {
+        let start = html.find("var config = ").unwrap() + "var config = ".len();
+        let rest = &html[start..];
+        // The template's own line endings are CRLF while some embedded script
+        // text is LF-only, so take whichever config terminator occurs first.
+        let end = [";\r\n", ";\n"]
+            .iter()
+            .filter_map(|terminator| rest.find(terminator))
+            .min()
+            .expect("config terminator");
+        let text = rest[..end].trim();
+        serde_json::from_str(text)
+            .unwrap_or_else(|error| panic!("embedded config JSON: {error}: {text:?}"))
     }
 
     #[test]
@@ -1835,7 +2052,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let (data, _, _) = build_pcbdata(&board, "nets");
+        let (data, _, _) = build_pcbdata(&board, "nets", &WaveBomOptions::default());
         assert_eq!(data["nets"], json!(["GND", "+3V3"]));
         assert_eq!(data["tracks"]["F"][0]["net"], "+3V3");
         assert_eq!(data["tracks"]["B"][0]["net"], data["tracks"]["F"][0]["net"]);
@@ -1867,7 +2084,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (data, _, _) = build_pcbdata(&board, "fallback");
+        let (data, _, _) = build_pcbdata(&board, "fallback", &WaveBomOptions::default());
         assert_eq!(data["nets"], json!(["Net1", "Net2", "Net3"]));
         assert_eq!(data["tracks"]["F"][0]["net"], "Net3");
         assert!(data["tracks"]["F"][1]["net"].is_null());
@@ -1964,7 +2181,7 @@ mod tests {
             regions,
             ..Default::default()
         };
-        let (data, _, _) = build_pcbdata(&board, "pour");
+        let (data, _, _) = build_pcbdata(&board, "pour", &WaveBomOptions::default());
         let zones = data["zones"]["F"].as_array().unwrap();
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0]["net"], "+3V3");
@@ -1989,8 +2206,8 @@ mod tests {
     #[test]
     fn renders_self_contained_viewer_with_embedded_data() {
         let board = ParsedBoard::default();
-        let (pcbdata, _, _) = build_pcbdata(&board, "demo");
-        let html = render_html(&pcbdata).unwrap();
+        let (pcbdata, _, _) = build_pcbdata(&board, "demo", &WaveBomOptions::default());
+        let html = render_html(&pcbdata, &WaveBomOptions::default()).unwrap();
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("var pcbdata = {"));
         assert!(html.contains("\"title\":\"demo\""));
@@ -1999,6 +2216,25 @@ mod tests {
         assert!(html.contains("window.onload"));
         assert!(html.contains("id=\"clear-saved-checkboxes\""));
         assert!(html.contains("window.clearSavedCheckboxStates"));
+    }
+
+    #[test]
+    fn viewer_treats_the_configured_board_rotation_as_degrees() {
+        let options = WaveBomOptions {
+            board_rotation: 45,
+            ..WaveBomOptions::default()
+        };
+        let (pcbdata, _, _) = build_pcbdata(&ParsedBoard::default(), "rotation", &options);
+        let html = render_html(&pcbdata, &options).unwrap();
+        assert!(html.contains("settings.boardRotation = config.board_rotation;"));
+        assert!(!html.contains("config.board_rotation * 5"));
+        assert!(
+            html.contains(
+                "id=\"boardRotation\" type=\"range\" min=\"-180\" max=\"180\" step=\"1\""
+            )
+        );
+        assert!(html.contains("settings.boardRotation = value;"));
+        assert!(!html.contains("settings.boardRotation = value * 5"));
     }
 
     #[test]
@@ -2025,14 +2261,363 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         let board = parse_pcbdoc_bytes(&bytes).unwrap();
         assert!(!board.components.is_empty());
-        let (data, groups, _) = build_pcbdata(&board, "fixture");
+        let (data, groups, _) = build_pcbdata(&board, "fixture", &WaveBomOptions::default());
         assert!(groups > 0);
         assert!(data["footprints"].as_array().unwrap().len() >= board.components.len());
-        let html = render_html(&data).unwrap();
+        let html = render_html(&data, &WaveBomOptions::default()).unwrap();
         assert!(html.contains("var pcbdata = {"));
         if let Some(output) = std::env::var_os("SEEX_IBOM_OUT") {
-            let result = generate_interactive_bom(Path::new(&path), Path::new(&output)).unwrap();
+            let result = generate_interactive_bom(
+                Path::new(&path),
+                Path::new(&output),
+                &WaveBomOptions::default(),
+            )
+            .unwrap();
             assert!(result.html_path.is_file());
         }
+    }
+
+    #[test]
+    fn wave_defaults_preserve_the_existing_export_behavior() {
+        let options = WaveBomOptions::default();
+        assert!(options.include_tracks_polygons);
+        assert!(options.include_vias);
+        assert!(options.include_nets);
+        assert!(options.blacklist_dnp);
+        assert!(options.blacklist_one_pad);
+        assert!(!options.blacklist_th);
+        assert!(!options.outline_mechanical1);
+        assert!(!options.dark_mode);
+        assert!(options.show_pads);
+        assert!(!options.show_fabrication);
+        assert!(options.show_silkscreen);
+        assert!(!options.highlight_pin1);
+        assert!(options.redraw_on_drag);
+        assert_eq!(options.board_rotation, 0);
+        assert_eq!(options.checkboxes, "Sourced,Placed");
+        assert_eq!(options.bom_view, "left-right");
+        assert_eq!(options.layer_view, "FB");
+        assert!(!options.open_browser);
+        assert!(!options.open_explorer);
+
+        let dirty = WaveBomOptions {
+            board_rotation: 400,
+            bom_view: "sideways".to_string(),
+            layer_view: "somewhere".to_string(),
+            checkboxes: " Sourced , , Placed ,".to_string(),
+            ..WaveBomOptions::default()
+        };
+        let clean = dirty.normalized();
+        assert_eq!(clean.board_rotation, 180);
+        assert_eq!(clean.bom_view, "left-right");
+        assert_eq!(clean.layer_view, "FB");
+        assert_eq!(clean.checkboxes, "Sourced,Placed");
+
+        let negative = WaveBomOptions {
+            board_rotation: -270,
+            bom_view: " BOM-ONLY ".to_string(),
+            layer_view: " b ".to_string(),
+            ..WaveBomOptions::default()
+        }
+        .normalized();
+        assert_eq!(negative.board_rotation, -180);
+        assert_eq!(negative.bom_view, "bom-only");
+        assert_eq!(negative.layer_view, "B");
+    }
+
+    #[test]
+    fn html_config_carries_every_html_defaults_option() {
+        let options = WaveBomOptions {
+            dark_mode: true,
+            show_pads: false,
+            show_fabrication: true,
+            show_silkscreen: false,
+            highlight_pin1: true,
+            redraw_on_drag: false,
+            board_rotation: -45,
+            checkboxes: " Sourced, Checked ,".to_string(),
+            bom_view: "top-bottom".to_string(),
+            layer_view: "B".to_string(),
+            ..WaveBomOptions::default()
+        };
+        let board = ParsedBoard::default();
+        let (pcbdata, _, _) = build_pcbdata(&board, "html-options", &options);
+        let html = render_html(&pcbdata, &options).unwrap();
+        let config = html_config(&html);
+        assert_eq!(config["dark_mode"], true);
+        assert_eq!(config["show_pads"], false);
+        assert_eq!(config["show_fabrication"], true);
+        assert_eq!(config["show_silkscreen"], false);
+        assert_eq!(config["highlight_pin1"], true);
+        assert_eq!(config["redraw_on_drag"], false);
+        assert_eq!(config["board_rotation"], -45);
+        assert_eq!(config["checkboxes"], "Sourced,Checked");
+        assert_eq!(config["bom_view"], "top-bottom");
+        assert_eq!(config["layer_view"], "B");
+        assert_eq!(config["extra_fields"], json!([]));
+        assert!(config["settings_version"].is_string());
+
+        // An out-of-range stored value must still produce a viewer-safe file.
+        let odd = WaveBomOptions {
+            board_rotation: 999,
+            bom_view: "nonsense".to_string(),
+            layer_view: "XX".to_string(),
+            ..WaveBomOptions::default()
+        };
+        let (pcbdata, _, _) = build_pcbdata(&board, "clamped", &odd);
+        let html = render_html(&pcbdata, &odd).unwrap();
+        let config = html_config(&html);
+        assert_eq!(config["board_rotation"], 180);
+        assert_eq!(config["bom_view"], "left-right");
+        assert_eq!(config["layer_view"], "FB");
+    }
+
+    fn options_test_board() -> ParsedBoard {
+        ParsedBoard {
+            nets: vec!["GND".to_string(), "+3V3".to_string()],
+            pads: vec![test_pad("1", LAYER_TOP, 0, NONE, 1.0, 1.0)],
+            vias: vec![test_pad("", LAYER_MULTI, 1, NONE, 2.0, 2.0)],
+            tracks: vec![PcbTrack {
+                layer: LAYER_TOP,
+                net: 0,
+                component: NONE,
+                polygon: NONE,
+                start: [0.0, 0.0],
+                end: [5.0, 0.0],
+                width: 0.2,
+            }],
+            fills: vec![PcbFill {
+                layer: LAYER_TOP,
+                net: 0,
+                x1_mm: 0.0,
+                y1_mm: 0.0,
+                x2_mm: 2.0,
+                y2_mm: 2.0,
+                rotation: 0.0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn include_options_remove_tracks_zones_nets_and_vias_independently() {
+        let board = options_test_board();
+        let defaults = WaveBomOptions::default();
+        let (data, _, _) = build_pcbdata(&board, "all-data", &defaults);
+        assert_eq!(data["tracks"]["F"].as_array().unwrap().len(), 1);
+        assert_eq!(data["zones"]["F"].as_array().unwrap().len(), 1);
+        assert_eq!(data["nets"], json!(["GND", "+3V3"]));
+        assert_eq!(data["footprints"][0]["pads"].as_array().unwrap().len(), 2);
+        assert_eq!(data["footprints"][0]["pads"][0]["net"], "GND");
+        assert_eq!(data["footprints"][0]["pads"][1]["net"], "+3V3");
+
+        let without_copper = WaveBomOptions {
+            include_tracks_polygons: false,
+            ..defaults.clone()
+        };
+        let (data, _, _) = build_pcbdata(&board, "no-copper", &without_copper);
+        assert!(data.get("tracks").is_none());
+        assert!(data.get("zones").is_none());
+        // Nets and the other data are independent of the copper switch.
+        assert!(data.get("nets").is_some());
+        assert_eq!(data["footprints"][0]["pads"].as_array().unwrap().len(), 2);
+
+        let without_nets = WaveBomOptions {
+            include_nets: false,
+            ..defaults.clone()
+        };
+        let (data, _, _) = build_pcbdata(&board, "no-nets", &without_nets);
+        assert!(data.get("nets").is_none());
+        assert!(data["tracks"]["F"][0]["net"].is_null());
+        assert!(data["zones"]["F"][0]["net"].is_null());
+        assert!(data["footprints"][0]["pads"][0].get("net").is_none());
+
+        let without_vias = WaveBomOptions {
+            include_vias: false,
+            ..defaults.clone()
+        };
+        let (data, _, _) = build_pcbdata(&board, "no-vias", &without_vias);
+        let pads = data["footprints"][0]["pads"].as_array().unwrap();
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0]["type"], "smd");
+
+        // Switching the copper off in HTML data also keeps the rest of the
+        // page working: no dangling tracks/zones keys are written.
+        let (pcbdata, _, _) = build_pcbdata(&board, "no-copper", &without_copper);
+        let html = render_html(&pcbdata, &without_copper).unwrap();
+        assert!(!html.contains("\"tracks\":{\"F\""));
+        assert!(!html.contains("\"zones\":{\"F\""));
+    }
+
+    #[test]
+    fn blacklist_options_decide_which_components_reach_the_bom() {
+        let board = ParsedBoard {
+            components: vec![
+                test_component("U1", "SOIC-8", "MCU"),
+                test_component("R1", "0402", "10k"),
+                test_component("D1", "SOD-323", "DNP"),
+                test_component("T1", "TO-220", "Regulator"),
+                test_component("C1", "0402", ""),
+            ],
+            pads: vec![
+                // U1: ordinary two-pad SMD part.
+                test_pad("1", LAYER_TOP, 0, 0, 0.0, 0.0),
+                test_pad("2", LAYER_TOP, 0, 0, 2.0, 0.0),
+                // R1: only one pad -> skiponepad.
+                test_pad("1", LAYER_TOP, 1, 1, 0.0, 0.0),
+                // D1: DNP comment.
+                test_pad("1", LAYER_TOP, 1, 2, 0.0, 0.0),
+                test_pad("2", LAYER_TOP, 1, 2, 2.0, 0.0),
+                // T1: one of its pads is Multi Layer -> through-hole part.
+                test_pad("1", LAYER_MULTI, 0, 3, 0.0, 0.0),
+                test_pad("2", LAYER_MULTI, 0, 3, 2.54, 0.0),
+                // C1: empty comment is not a DNP marker; its value falls back
+                // to the footprint name and it stays in the BOM.
+                test_pad("1", LAYER_TOP, 0, 4, 0.0, 0.0),
+                test_pad("2", LAYER_TOP, 0, 4, 2.0, 0.0),
+            ],
+            nets: vec!["GND".to_string(), "SIG".to_string()],
+            ..Default::default()
+        };
+
+        let groups = |options: &WaveBomOptions| {
+            let (data, count, skipped) = build_pcbdata(&board, "blacklist", options);
+            assert_eq!(data["bom"]["both"].as_array().unwrap().len(), count);
+            // Every component remains on the board for drawing and highlighting.
+            assert_eq!(data["footprints"].as_array().unwrap().len(), 5);
+            (count, skipped)
+        };
+
+        let defaults = WaveBomOptions::default();
+        let (count, skipped) = groups(&defaults);
+        assert_eq!(count, 3, "U1, T1 and the empty-comment C1 are listed");
+        assert_eq!(skipped, 2, "R1 is single-pad and D1 is DNP");
+
+        let keep_single_pad = WaveBomOptions {
+            blacklist_one_pad: false,
+            ..defaults.clone()
+        };
+        assert_eq!(groups(&keep_single_pad).0, 4);
+
+        let keep_dnp_comments = WaveBomOptions {
+            blacklist_dnp: false,
+            ..defaults.clone()
+        };
+        // R1 is still excluded by the one-pad rule.
+        assert_eq!(groups(&keep_dnp_comments).0, 4);
+        let keep_dnp_and_single_pad = WaveBomOptions {
+            blacklist_dnp: false,
+            blacklist_one_pad: false,
+            ..defaults.clone()
+        };
+        assert_eq!(groups(&keep_dnp_and_single_pad).0, 5);
+
+        let skip_through_hole = WaveBomOptions {
+            blacklist_th: true,
+            ..defaults.clone()
+        };
+        let (count, skipped) = groups(&skip_through_hole);
+        assert_eq!(count, 2, "U1 and C1 survive when TH parts are blocked too");
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn outline_layer_choice_reads_that_layers_tracks_and_arcs() {
+        let board = ParsedBoard {
+            tracks: vec![
+                PcbTrack {
+                    layer: LAYER_KEEP_OUT,
+                    net: NONE,
+                    component: NONE,
+                    polygon: NONE,
+                    start: [0.0, 0.0],
+                    end: [10.0, 0.0],
+                    width: 0.2,
+                },
+                PcbTrack {
+                    layer: LAYER_MECHANICAL_1,
+                    net: NONE,
+                    component: NONE,
+                    polygon: NONE,
+                    start: [0.0, 0.0],
+                    end: [20.0, 0.0],
+                    width: 0.2,
+                },
+            ],
+            arcs: vec![PcbArc {
+                layer: LAYER_MECHANICAL_1,
+                polygon: NONE,
+                center: [20.0, 5.0],
+                radius: 5.0,
+                start_angle: 0.0,
+                end_angle: 90.0,
+                width: 0.2,
+            }],
+            // A stale Board6 shape must not override the explicitly chosen
+            // layer while that layer has outline primitives.
+            outline: vec![
+                OutlineVertex {
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                },
+                OutlineVertex {
+                    x_mm: 99.0,
+                    y_mm: 0.0,
+                },
+                OutlineVertex {
+                    x_mm: 99.0,
+                    y_mm: 99.0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let keep_out = WaveBomOptions::default();
+        let (data, _, _) = build_pcbdata(&board, "keepout", &keep_out);
+        let edges = data["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0]["layer"], LAYER_KEEP_OUT);
+        assert_eq!(edges[0]["end"], json!([10.0, 0.0]));
+
+        let mechanical = WaveBomOptions {
+            outline_mechanical1: true,
+            ..WaveBomOptions::default()
+        };
+        let (data, _, _) = build_pcbdata(&board, "mech1", &mechanical);
+        let edges = data["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2, "Mechanical 1 track and arc");
+        assert!(edges.iter().all(|edge| edge["layer"] == LAYER_MECHANICAL_1));
+        assert_eq!(edges[0]["type"], "segment");
+        assert_eq!(edges[0]["end"], json!([20.0, 0.0]));
+        assert_eq!(edges[1]["type"], "arc");
+        assert_eq!(edges[1]["radius"], 5.0);
+
+        // With no primitives on the chosen layer, the Board6 board shape is
+        // still available as the fallback outline.
+        let board_shape_only = ParsedBoard {
+            outline: vec![
+                OutlineVertex {
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                },
+                OutlineVertex {
+                    x_mm: 10.0,
+                    y_mm: 0.0,
+                },
+                OutlineVertex {
+                    x_mm: 10.0,
+                    y_mm: 10.0,
+                },
+                OutlineVertex {
+                    x_mm: 0.0,
+                    y_mm: 10.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let (data, _, _) = build_pcbdata(&board_shape_only, "shape", &mechanical);
+        let edges = data["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 4);
+        assert_eq!(edges[0]["end"], json!([10.0, 0.0]));
     }
 }

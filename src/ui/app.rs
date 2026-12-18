@@ -17,6 +17,7 @@ use gpui::*;
 use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::scroll::ScrollbarMode;
+use gpui_component::slider::SliderState;
 use gpui_component::{InteractiveElementExt as _, Root, Theme as KitTheme, ThemeMode};
 
 use crate::config::{AppConfig, ExportConfig, MonitorConfig};
@@ -51,6 +52,14 @@ pub enum Page {
     /// The standalone LCSC model download page: the collected part numbers,
     /// each checked for an EasyEDA 3D model.
     Models,
+}
+
+/// Which pane of the soldering-map settings panel is showing: the reference
+/// dialog's General tab or its HTML-defaults tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaveSettingsTab {
+    General,
+    HtmlDefaults,
 }
 
 /// Every text box the pages own, created the first time a page asks for it.
@@ -89,6 +98,8 @@ pub enum InputSlot {
     WavePcbPath,
     /// Folder the soldering-map HTML is written into.
     WaveOutputPath,
+    /// Comma-separated BOM check-off column names written into the HTML config.
+    WaveCheckboxes,
     /// Library viewer: fuzzy name search in the left entry list.
     LibrarySearch,
 }
@@ -448,6 +459,11 @@ pub struct SeexUi {
     pub bom_run: Arc<Mutex<crate::bom_export::BomRunState>>,
     /// Worker state of the soldering-map HTML generator.
     pub ibom_run: Arc<Mutex<crate::ibom::IbomRunState>>,
+    /// Which soldering-map settings tab is open.
+    pub wave_settings_tab: WaveSettingsTab,
+    /// Board-rotation slider of the HTML-defaults tab, created the first time
+    /// the soldering-map page is drawn.
+    pub wave_rotation_slider: Option<Entity<SliderState>>,
 }
 
 pub fn app_title() -> String {
@@ -812,6 +828,8 @@ impl SeexUi {
             wave_pcb_loaded_path: configured_wave_pcb_path,
             bom_run: Arc::new(Mutex::new(crate::bom_export::BomRunState::default())),
             ibom_run: Arc::new(Mutex::new(crate::ibom::IbomRunState::default())),
+            wave_settings_tab: WaveSettingsTab::General,
+            wave_rotation_slider: None,
         }
     }
 
@@ -1067,6 +1085,10 @@ impl SeexUi {
                 locale::t("Soldering-map export directory", "焊接图导出目录"),
                 field(|state| state.wave_output_path.clone()),
             ),
+            InputSlot::WaveCheckboxes => (
+                locale::t("e.g. Sourced,Placed", "例如 Sourced,Placed"),
+                field(|state| state.wave_bom.checkboxes.clone()),
+            ),
         }
     }
 
@@ -1165,6 +1187,11 @@ impl SeexUi {
             InputSlot::WaveOutputPath => {
                 if let Ok(mut state) = self.state.lock() {
                     state.wave_output_path = crate::monitor::normalize_path_string(value.trim());
+                }
+            }
+            InputSlot::WaveCheckboxes => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.wave_bom.checkboxes = value;
                 }
             }
             // The Altium editor boxes are working copies, not settings: typing
@@ -1803,6 +1830,11 @@ impl SeexUi {
                 "Soldering-map export directory",
                 "焊接图导出目录",
             ),
+            (
+                InputSlot::WaveCheckboxes,
+                "e.g. Sourced,Placed",
+                "例如 Sourced,Placed",
+            ),
         ] {
             if let Some(entity) = self.inputs.get(&slot).cloned() {
                 entity.update(cx, |state, cx| {
@@ -2378,6 +2410,7 @@ pub fn apply_config_to_state(config: &AppConfig, state: &mut MonitorState) {
     state.bom_output_path = crate::monitor::normalize_path_string(&config.export.bom_output_path);
     state.wave_pcb_path = crate::monitor::normalize_path_string(&config.export.wave_pcb_path);
     state.wave_output_path = crate::monitor::normalize_path_string(&config.export.wave_output_path);
+    state.wave_bom = config.export.wave_bom.normalized();
     state.set_matched_save_path(config.monitor.matched_save_path.clone());
     state.set_bom_language(config.monitor.bom_language.clone());
     // A config written before the Models page existed has no download folder:
@@ -2431,6 +2464,7 @@ pub fn snapshot_config(
             bom_output_path: state.bom_output_path.clone(),
             wave_pcb_path: state.wave_pcb_path.clone(),
             wave_output_path: state.wave_output_path.clone(),
+            wave_bom: state.wave_bom.normalized(),
         },
         monitor: MonitorConfig {
             matched_save_path: state.matched_save_path.clone(),
