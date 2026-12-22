@@ -2141,7 +2141,7 @@ mod tests {
     }
 
     #[test]
-    fn design_item_id_and_library_reference_use_the_lcsc_product_model() {
+    fn design_item_id_and_library_reference_follow_the_component_name() {
         let component = build_component_from_payload(&sample_payload(), "ME2808A22M3G").unwrap();
         assert_eq!(component.schlib_name(), "ME2808A22M3G");
         let data = String::from_utf8_lossy(&component.schlib_data_bytes()).into_owned();

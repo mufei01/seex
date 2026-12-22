@@ -752,8 +752,8 @@ impl SeexUi {
                         .text_size(px(SMALL))
                         .text_color(theme::muted())
                         .child(locale::t(
-                            "C column: letters only, the software appends the English question mark automatically (J → J?, U → U?). D column: split at the first comma into part number and description. E column is an optional note and is ignored.",
-                            "C 列只填英文字母，软件自动补英文问号（J → J?、U → U?）；D 列用第一个逗号分隔料号和物料描述；E 列备注导入时忽略。",
+                            "C column: letters only, the software appends the English question mark automatically (J → J?, U → U?). D column: the whole cell is copied to Design Item ID; the text before the first comma is the part number (output library name), and the text before the second comma is Description. E column is an optional note and is ignored.",
+                            "C 列只填英文字母，软件自动补英文问号（J → J?、U → U?）；D 列整格原样写入 Design Item ID，第一个逗号前为料号（输出库名），第二个逗号前为 Description；E 列备注导入时忽略。",
                         )),
                 )
                 .child(

@@ -1,14 +1,14 @@
 ; seex Windows installer script (Inno Setup 6+).
 ;
 ; Build from the repository root with:
-;   & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\seex.iss"
+;   & "C:\Users\mufei\AppData\Local\Programs\Inno Setup 6\ISCC.exe" "installer\seex.iss"
 ;
 ; The release workflow can override AppVersion, SourceExe, SetupIcon and
 ; OutputDir with ISCC's /D switches, e.g.:
-;   ISCC.exe /DAppVersion=7.4.1 /DSourceExe=..\target\release\seex.exe installer\seex.iss
+;   ISCC.exe /DAppVersion=7.4.2 /DSourceExe=..\target\release\seex.exe installer\seex.iss
 
 #ifndef AppVersion
-  #define AppVersion "7.4.1"
+  #define AppVersion "7.4.2"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\seex.exe"

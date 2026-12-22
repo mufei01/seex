@@ -1128,6 +1128,7 @@ async fn build_named_merged_component(
             color_bgr(schematic_stroke_color),
             fill_bgr(schematic_fill_color),
             custom,
+            None,
         )?;
         Some(schlib_record_from_component(&component)?)
     } else {

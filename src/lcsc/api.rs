@@ -309,9 +309,9 @@ fn bom_product_from_value(value: &Value, fallback_id: &str) -> Result<LcscBomPro
         .unwrap_or_default()
         .trim()
         .to_string();
-    // `productModel` is the catalogue's product model ("RP2040"), which is
-    // what Altium's Design Item ID should show. `title` is only a fallback
-    // for the rare record without a model field.
+    // `productModel` is the catalogue's product model ("RP2040"); `title` is
+    // only a fallback for the rare record without a model field. BOM export
+    // keeps it as catalogue metadata but takes Design Item ID from the workbook.
     let product_model = ["productModel", "title"]
         .into_iter()
         .find_map(|key| {

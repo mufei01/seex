@@ -290,6 +290,7 @@ pub(crate) fn build_schlib_component_from_detail(
         0x68380B,
         0xE0FFFF,
         &CustomSchParams::default(),
+        None,
     )
 }
 
@@ -303,8 +304,9 @@ pub(crate) fn build_schlib_component_from_detail_with_color(
     stroke_color_bgr: i32,
     fill_color_bgr: i32,
     custom: &CustomSchParams,
+    description_override: Option<&str>,
 ) -> Result<Component> {
-    let metadata = build_schlib_metadata(
+    let mut metadata = build_schlib_metadata(
         item,
         symbol_data,
         footprint_model_name,
@@ -312,6 +314,11 @@ pub(crate) fn build_schlib_component_from_detail_with_color(
         english_metadata,
         custom,
     );
+    // BOM mode supplies its own Description from the workbook. Applying the
+    // override here keeps any catalogue description out of the symbol.
+    if let Some(description) = description_override {
+        metadata.description = Some(description.to_string());
+    }
     build_component_from_payload_with_metadata_and_color(
         symbol_data,
         component_name,
@@ -469,6 +476,7 @@ pub async fn export_schlib_with_options(
         stroke_color_bgr,
         fill_color_bgr,
         custom,
+        None,
     )?;
     write_schlib(&component, &out_file)?;
     Ok(out_file)

@@ -3,13 +3,15 @@
 //! A BOM workbook supplies several parts in one go. Each row names a hierarchy,
 //! a LiChuang (LCSC) part number, and a custom name split as
 //! `料号,具体参数`. For every row we fetch the catalogue record, write the five
-//! fixed schematic parameters. Every export first creates a new batch folder
-//! under the chosen output directory, then puts three folders inside it:
-//! schematic libraries, footprint libraries and datasheets. Every artefact
-//! shares the `<料号>_A` stem and has its own export status. 3D models are not
-//! written as separate files by BOM mode: Refresh preview reports whether one
-//! exists (`存在`) or is missing (`缺失`), and Altium PcbLib embeds available
-//! models.
+//! fixed schematic parameters. The complete fourth column becomes Altium's
+//! Design Item ID and its second comma-separated field becomes Description;
+//! the schematic carries no catalogue datasheet link. Every export first
+//! creates a new batch folder under the chosen output directory, then puts
+//! three folders inside it: schematic libraries, footprint libraries and
+//! datasheets. Every artefact shares the `<料号>_A` stem and has its own export
+//! status. 3D models are not written as separate files by BOM mode: Refresh
+//! preview reports whether one exists (`存在`) or is missing (`缺失`), and
+//! Altium PcbLib embeds available models.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -82,12 +84,30 @@ pub struct BomImportRow {
     pub pin_prefix: String,
     pub part_number: String,
     pub detail: String,
+    /// The complete fourth-column text, copied verbatim to Altium's Design
+    /// Item ID (the library component name).
+    pub design_item_id: String,
+    /// The second comma-separated field of the fourth column: the symbol's
+    /// Description field.
+    pub description: String,
 }
 
 impl BomImportRow {
     /// The shared file stem: `<料号>_A`. A trailing `_A` is not doubled.
     pub fn library_name(&self) -> String {
         library_name_for_part_number(&self.part_number)
+    }
+
+    /// The description written to the symbol: the second comma-separated field
+    /// of the fourth column. An empty field gets the same local placeholder the
+    /// other fixed BOM parameters use rather than a catalogue description.
+    pub fn schematic_description(&self) -> &str {
+        let description = self.description.trim();
+        if description.is_empty() {
+            "未知"
+        } else {
+            description
+        }
     }
 }
 
@@ -110,6 +130,8 @@ pub fn bom_status_key(
         row.pin_prefix.clone(),
         row.part_number.clone(),
         row.detail.clone(),
+        row.design_item_id.clone(),
+        row.description.clone(),
     ]
     .join("\u{1f}")
 }
@@ -171,14 +193,7 @@ pub fn normalize_pin_prefix(value: &str) -> Option<String> {
 /// commas.
 pub fn split_custom_name(value: &str) -> Option<(String, String)> {
     let text = clean_text(value);
-    let ascii = text.find(',');
-    let wide = text.find('，');
-    let index = match (ascii, wide) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return None,
-    };
+    let index = first_comma_index(&text)?;
     let (part_number, detail) = text.split_at(index);
     let detail = detail
         .strip_prefix(',')
@@ -189,6 +204,27 @@ pub fn split_custom_name(value: &str) -> Option<(String, String)> {
         return None;
     }
     Some((part_number, clean_text(detail)))
+}
+
+/// Returns the text before the second comma of the fourth column. That is the
+/// symbol's Description: for `20123923,贴片IC,电压检测芯片,...` it is
+/// `贴片IC`. A cell with only one comma uses everything after that comma.
+pub fn description_from_custom_name(value: &str) -> Option<String> {
+    let text = clean_text(value);
+    let index = first_comma_index(&text)?;
+    let separator = text[index..].chars().next()?;
+    let rest = &text[index + separator.len_utf8()..];
+    let end = first_comma_index(rest).unwrap_or(rest.len());
+    Some(clean_text(&rest[..end]))
+}
+
+fn first_comma_index(text: &str) -> Option<usize> {
+    match (text.find(','), text.find('，')) {
+        (Some(ascii), Some(wide)) => Some(ascii.min(wide)),
+        (Some(ascii), None) => Some(ascii),
+        (None, Some(wide)) => Some(wide),
+        (None, None) => None,
+    }
 }
 
 /// Reads the first worksheet. Row 1 is the header and row 2 is the example;
@@ -253,6 +289,7 @@ pub fn read_bom_excel(path: &Path) -> Result<Vec<BomImportRow>, String> {
                 }
             ));
         };
+        let description = description_from_custom_name(&custom).unwrap_or_default();
         let library_name = library_name_for_part_number(&part_number);
         if !seen_names.insert(library_name.to_lowercase()) {
             return Err(format!(
@@ -267,6 +304,8 @@ pub fn read_bom_excel(path: &Path) -> Result<Vec<BomImportRow>, String> {
             pin_prefix,
             part_number,
             detail,
+            design_item_id: custom,
+            description,
         });
     }
     if rows.is_empty() {
@@ -1404,8 +1443,8 @@ async fn export_bom_row(
                 Ok(Some(item)) => {
                     export_altium_bom_libraries(
                         request,
-                        &product,
                         &custom,
+                        row,
                         &library,
                         &item,
                         lceda,
@@ -1432,8 +1471,8 @@ async fn export_bom_row(
 #[allow(clippy::too_many_arguments)]
 async fn export_altium_bom_libraries(
     request: &BomExportRequest,
-    product: &LcscBomProduct,
     custom: &CustomSchParams,
+    row: &BomImportRow,
     library: &str,
     item: &SearchItem,
     lceda: &LcedaClient,
@@ -1471,10 +1510,16 @@ async fn export_altium_bom_libraries(
             ArtifactOutcome::failed(format!("获取原理图符号失败：{error}")),
         ),
         Some(Ok(symbol_data)) => {
-            // Altium shows the library component name as Design Item ID.
-            // Use only the catalogue's product model here, while the output
-            // file stays named after the user's PLM `<料号>_A` stem.
-            let symbol_name = product.design_item_id(library);
+            // Altium shows the library component name as Design Item ID. BOM
+            // export copies the whole fourth column there; the catalogue's
+            // product model is no longer used. The output file stays named
+            // after the user's PLM `<料号>_A` stem.
+            let symbol_name = if row.design_item_id.trim().is_empty() {
+                library
+            } else {
+                row.design_item_id.trim()
+            };
+            let description = row.schematic_description();
             let built = build_schlib_component_from_detail_with_color(
                 item,
                 &symbol_data,
@@ -1485,6 +1530,7 @@ async fn export_altium_bom_libraries(
                 color_bgr(request.schematic_stroke_color),
                 fill_bgr(request.schematic_fill_color),
                 custom,
+                Some(description),
             );
             let outcome = match built {
                 Err(error) => ArtifactOutcome::failed(format!("生成原理图库失败：{error}")),
@@ -1583,6 +1629,7 @@ async fn export_kicad_bom_libraries(
                 }
             };
         apply_custom_parameters(&mut symbol, custom);
+        apply_bom_symbol_fields(&mut symbol, row);
         let symbol_text = match SymbolExporter::new(KicadVersion::V6).export(&symbol) {
             Ok(text) => text,
             Err(error) => {
@@ -1624,6 +1671,17 @@ async fn export_kicad_bom_libraries(
     report.set(BomArtifact::Schematic, symbol_outcome);
     report.set(BomArtifact::Footprint, footprint_outcome);
     report
+}
+
+/// BOM symbols carry the workbook's five parameters and its Description only.
+/// Drop the catalogue-only fields (notably the LCSC datasheet link) and set
+/// Description from the second comma-separated field of the fourth column.
+fn apply_bom_symbol_fields(symbol: &mut crate::kicad::KiSymbol, row: &BomImportRow) {
+    symbol.description = row.schematic_description().to_string();
+    symbol.datasheet.clear();
+    symbol.manufacturer.clear();
+    symbol.lcsc_id.clear();
+    symbol.jlc_id.clear();
 }
 
 pub fn target_label(target: &str) -> &'static str {
@@ -1798,9 +1856,14 @@ mod tests {
         assert_eq!(rows[0].pin_prefix, "U?");
         assert_eq!(rows[0].part_number, "RP2040");
         assert_eq!(rows[0].detail, "具体参数,包含逗号");
+        assert_eq!(rows[0].design_item_id, "RP2040,具体参数,包含逗号");
+        assert_eq!(rows[0].description, "具体参数");
         assert_eq!(rows[1].excel_row, 4);
         assert_eq!(rows[1].lcsc_id, "C25744");
         assert_eq!(rows[1].pin_prefix, "LED?");
+        assert_eq!(rows[1].design_item_id, "RES-1,10k");
+        // One comma only: everything after it is the Description.
+        assert_eq!(rows[1].description, "10k");
         fs::remove_file(path).unwrap();
     }
 
@@ -1868,6 +1931,30 @@ mod tests {
     }
 
     #[test]
+    fn description_is_the_field_before_the_second_comma() {
+        assert_eq!(
+            description_from_custom_name(
+                "20123923,贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)"
+            )
+            .as_deref(),
+            Some("贴片IC")
+        );
+        assert_eq!(
+            description_from_custom_name(" 20123923 ， 贴片IC ，电压检测芯片 ").as_deref(),
+            Some("贴片IC")
+        );
+        assert_eq!(
+            description_from_custom_name("RP2040,具体参数").as_deref(),
+            Some("具体参数")
+        );
+        assert_eq!(description_from_custom_name("no comma"), None);
+        assert_eq!(
+            description_from_custom_name(",leading").as_deref(),
+            Some("leading")
+        );
+    }
+
+    #[test]
     fn pin_prefix_accepts_letters_and_appends_one_question_mark() {
         assert_eq!(normalize_pin_prefix("J").as_deref(), Some("J?"));
         assert_eq!(normalize_pin_prefix(" led ").as_deref(), Some("LED?"));
@@ -1887,6 +1974,8 @@ mod tests {
             pin_prefix: "U?".into(),
             part_number: "RP2040".into(),
             detail: "具体参数".into(),
+            design_item_id: "RP2040,具体参数".into(),
+            description: "具体参数".into(),
         };
         let key = bom_status_key("E:/bom.xlsx", "altium", "E:/out", &row);
         assert_eq!(
@@ -1914,6 +2003,8 @@ mod tests {
             pin_prefix: "J?".into(),
             part_number: "RP2040".into(),
             detail: "ARM Cortex-M0+".into(),
+            design_item_id: "RP2040,ARM Cortex-M0+".into(),
+            description: "ARM Cortex-M0+".into(),
         };
         let product = LcscBomProduct {
             sku: "C2040".into(),
@@ -1935,6 +2026,157 @@ mod tests {
                 ("重量".to_string(), "0.18".to_string()),
             ]
         );
+    }
+
+    fn example_bom_row() -> BomImportRow {
+        BomImportRow {
+            excel_row: 3,
+            hierarchy: "3".into(),
+            lcsc_id: "C12345".into(),
+            pin_prefix: "U?".into(),
+            part_number: "20123923".into(),
+            detail: "贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)".into(),
+            design_item_id: "20123923,贴片IC,电压检测芯片,me2808a22m3g,MICRONE(南京微盟)".into(),
+            description: "贴片IC".into(),
+        }
+    }
+
+    fn example_bom_product() -> LcscBomProduct {
+        LcscBomProduct {
+            sku: "C12345".into(),
+            product_model: "ME2808A22M3G".into(),
+            package: "SOT-23-3".into(),
+            weight_grams: 0.05,
+            datasheet_url: Some("https://www.lcsc.com/datasheet/C12345.pdf".into()),
+        }
+    }
+
+    #[test]
+    fn bom_altium_symbol_uses_workbook_design_item_id_and_description_only() {
+        let row = example_bom_row();
+        let custom = custom_params_for_row(&row, &example_bom_product());
+        let item = SearchItem {
+            index: 0,
+            display_title: "ME2808A22M3G".into(),
+            title: String::new(),
+            manufacturer: "MICRONE".into(),
+            model_uuid: None,
+            raw: serde_json::json!({
+                "product_code": "C12345",
+                "description": "Catalogue description from LCSC",
+                "attributes": {
+                    "Manufacturer Part": "ME2808A22M3G",
+                    "LCSC Part Name": "Catalogue description from LCSC",
+                    "Voltage": "5V"
+                }
+            }),
+        };
+        let symbol_data = serde_json::json!({
+            "result": {
+                "description": "Catalogue description from LCSC",
+                "dataStr": r#"["DOCTYPE","SYMBOL","1.1"]
+["PART","U.1",{"BBOX":[-10,-10,10,10]}]
+["RECT","body",-10,-10,10,10,0,0,0,"st1",0]
+["ATTR","root1","","Symbol","TEST",false,false,null,null,0,"st3",0]
+["ATTR","root2","","Designator","U?",false,false,null,null,0,"st3",0]
+["PIN","p1",1,null,-20,0,10,0,null,0,0,1]
+["ATTR","p1n","p1","NAME","A",false,true,-5,0,0,"st3",0]
+["ATTR","p1d","p1","NUMBER","1",false,true,-10,0,0,"st4",0]"#
+            }
+        });
+
+        let component = build_schlib_component_from_detail_with_color(
+            &item,
+            &symbol_data,
+            &row.design_item_id,
+            Some(&row.library_name()),
+            Some("20123923_A.PcbLib"),
+            None,
+            0,
+            0,
+            &custom,
+            Some(row.schematic_description()),
+        )
+        .unwrap();
+
+        assert_eq!(component.schlib_name(), row.design_item_id);
+        let data = component.schlib_data_bytes();
+        let text = String::from_utf8_lossy(&data);
+        assert!(
+            text.contains(&format!("%UTF8%LIBREFERENCE={}", row.design_item_id)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("%UTF8%DESIGNITEMID={}", row.design_item_id)),
+            "{text}"
+        );
+        assert!(text.contains("%UTF8%COMPONENTDESCRIPTION=贴片IC"), "{text}");
+        for (name, value) in custom.rows() {
+            assert!(text.contains(&name), "missing parameter {name}");
+            assert!(text.contains(&value), "missing value {value}");
+        }
+        assert!(!text.contains("Catalogue description"));
+        assert!(!text.contains("lcsc.com"));
+        assert!(!text.contains("ComponentLink1"));
+        assert!(!text.contains("Supplier 1"));
+        assert!(!text.contains("Voltage"));
+
+        // The Unicode component name and Description also survive a full
+        // SchLib write/read round trip.
+        let path = temp_path("unicode-schlib");
+        write_schlib(&component, &path).unwrap();
+        let records = crate::altium::merge::read_schlib_records(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, row.design_item_id);
+        assert_eq!(records[0].description, "贴片IC");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bom_kicad_symbol_drops_catalogue_link_and_uses_workbook_fields() {
+        let row = example_bom_row();
+        let custom = custom_params_for_row(&row, &example_bom_product());
+        let mut symbol = crate::kicad::KiSymbol {
+            name: "20123923_A".into(),
+            reference: "U".into(),
+            value: "ME2808A22M3G".into(),
+            description: "Catalogue description from LCSC".into(),
+            footprint: "20123923_A:20123923_A".into(),
+            datasheet: "https://www.lcsc.com/product-detail/C12345.html".into(),
+            manufacturer: "MICRONE".into(),
+            lcsc_id: "C12345".into(),
+            jlc_id: "C12345".into(),
+            extra_properties: Vec::new(),
+            units: Vec::new(),
+            pins: Vec::new(),
+            rectangles: Vec::new(),
+            circles: Vec::new(),
+            arcs: Vec::new(),
+            polylines: Vec::new(),
+            texts: Vec::new(),
+        };
+        apply_custom_parameters(&mut symbol, &custom);
+        apply_bom_symbol_fields(&mut symbol, &row);
+
+        assert_eq!(symbol.description, "贴片IC");
+        assert!(symbol.datasheet.is_empty());
+        assert!(symbol.manufacturer.is_empty());
+        assert!(symbol.lcsc_id.is_empty());
+        assert!(symbol.jlc_id.is_empty());
+        assert_eq!(symbol.extra_properties.len(), CUSTOM_PARAMETER_NAMES.len());
+
+        let text = SymbolExporter::new(KicadVersion::V6)
+            .export(&symbol)
+            .unwrap();
+        assert!(text.contains("\"Description\"\n      \"贴片IC\""), "{text}");
+        assert!(!text.contains("lcsc.com"), "{text}");
+        assert!(!text.contains("\"Manufacturer\""), "{text}");
+        assert!(!text.contains("\"LCSC Part\""), "{text}");
+        assert!(!text.contains("\"JLC Part\""), "{text}");
+        for (name, value) in custom.rows() {
+            assert!(text.contains(&format!("\"{name}\"")), "{name}");
+            assert!(text.contains(&format!("\"{value}\"")), "{value}");
+        }
     }
 
     #[test]
@@ -2044,6 +2286,8 @@ mod tests {
             pin_prefix: "U?".into(),
             part_number: "RP2040".into(),
             detail: "ARM Cortex-M0+".into(),
+            design_item_id: "RP2040,ARM Cortex-M0+".into(),
+            description: "ARM Cortex-M0+".into(),
         };
         let library = row.library_name();
         let request = BomExportRequest {
@@ -2141,6 +2385,9 @@ mod tests {
                 pin_prefix: "U?".into(),
                 part_number: "RP2040_MAIN".into(),
                 detail: "贴片IC,电压检测芯片,ME2808A22M3G,MICRONE(南京微盟)".into(),
+                design_item_id: "RP2040_MAIN,贴片IC,电压检测芯片,ME2808A22M3G,MICRONE(南京微盟)"
+                    .into(),
+                description: "贴片IC".into(),
             },
             BomImportRow {
                 excel_row: 3,
@@ -2149,6 +2396,8 @@ mod tests {
                 pin_prefix: "IC?".into(),
                 part_number: "RP2040_AUX".into(),
                 detail: "第二颗，验证多器件".into(),
+                design_item_id: "RP2040_AUX,第二颗，验证多器件".into(),
+                description: "第二颗".into(),
             },
         ];
         let request = BomExportRequest {
@@ -2238,13 +2487,21 @@ mod tests {
                     .windows(needle.len())
                     .any(|window| window == needle)
             };
-            assert!(contains(b"LIBREFERENCE=RP2040"));
-            assert!(contains(b"DESIGNITEMID=RP2040"));
+            assert!(contains(
+                format!("%UTF8%LIBREFERENCE={}", row.design_item_id).as_bytes()
+            ));
+            assert!(contains(
+                format!("%UTF8%DESIGNITEMID={}", row.design_item_id).as_bytes()
+            ));
+            assert!(contains(
+                format!("%UTF8%COMPONENTDESCRIPTION={}", row.description).as_bytes()
+            ));
             assert!(
                 contains(row.detail.as_bytes()),
                 "the complete text after 料号, must be written into the 物料描述 parameter"
             );
             assert!(!contains(format!("LIBREFERENCE={name}").as_bytes()));
+            assert!(!contains(b"ComponentLink1"));
             let status_key = bom_status_key(
                 &request.workbook_path,
                 &request.target,
@@ -2272,13 +2529,21 @@ mod tests {
         assert!(summary.starts_with("Status: Success"), "{summary}");
         let kicad_batch_dir = PathBuf::from(state.lock().unwrap().output_dir.clone());
         assert_eq!(kicad_batch_dir.parent(), Some(kicad_root.as_path()));
-        for name in ["RP2040_MAIN_A", "RP2040_AUX_A"] {
+        for (name, row) in ["RP2040_MAIN_A", "RP2040_AUX_A"]
+            .into_iter()
+            .zip(kicad_request.rows.iter())
+        {
+            let symbol_path = kicad_batch_dir
+                .join(SCHEMATIC_FOLDER)
+                .join(format!("{name}.kicad_sym"));
+            assert!(symbol_path.is_file());
+            let symbol_text = fs::read_to_string(&symbol_path).unwrap();
             assert!(
-                kicad_batch_dir
-                    .join(SCHEMATIC_FOLDER)
-                    .join(format!("{name}.kicad_sym"))
-                    .is_file()
+                symbol_text.contains(&format!("\"Description\"\n      \"{}\"", row.description))
             );
+            assert!(!symbol_text.contains("lcsc.com/product-detail"));
+            assert!(!symbol_text.contains("\"Manufacturer\""));
+            assert!(!symbol_text.contains("\"LCSC Part\""));
             assert!(
                 kicad_batch_dir
                     .join(FOOTPRINT_FOLDER)
