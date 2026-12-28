@@ -11,21 +11,186 @@
 //! resize frame on the left, right and bottom edges, so a small subclass
 //! answers `WM_NCHITTEST` with the matching resize border for points just
 //! inside the client edge.
+//!
+//! The region has to survive minimize/restore cycles. gpui only rebuilds the
+//! region when its viewport size, scale or maximised flag changes, and those
+//! often report the same values across a minimize/restore, so a region built
+//! from minimized-window geometry (whose window rectangle sits at -32000 and
+//! whose client size can read as zero) can persist with a broken offset and
+//! clip one side of the restored window away. The subclass below therefore
+//! tracks the iconic state and rebuilds the region from fresh geometry the
+//! moment the window is restored, and the gpui-driven path skips minimized
+//! windows entirely.
 
 use gpui::*;
 
 #[cfg(target_os = "windows")]
-pub fn install(window: &Window) {
+mod native {
     use std::ffi::c_void;
 
+    pub type Hwnd = *mut c_void;
+    pub type Hrgn = *mut c_void;
+
+    pub type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        pub fn SetWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize, data: usize) -> i32;
+        pub fn RemoveWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize) -> i32;
+        pub fn DefSubclassProc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
+        pub fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        pub fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        pub fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
+        pub fn SetWindowRgn(hwnd: Hwnd, region: Hrgn, redraw: i32) -> i32;
+        pub fn IsZoomed(hwnd: Hwnd) -> i32;
+        pub fn IsIconic(hwnd: Hwnd) -> i32;
+        pub fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+        pub fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        pub fn CreateRoundRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> Hrgn;
+        pub fn DeleteObject(object: Hrgn) -> i32;
+    }
+}
+
+/// The rounded window region (Windows): remembers the radius between gpui
+/// render calls so the resize subclass can rebuild it after a restore.
+#[cfg(target_os = "windows")]
+mod region {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use super::native::*;
+
+    const SIZE_MINIMIZED: usize = 1;
+
+    /// The rounded radius to clip the window with, in device pixels. `0`
+    /// means "no region" (the maximised state). The subclass re-applies it
+    /// after a restore, so it must outlive the gpui render call that set it.
+    static RADIUS_BITS: AtomicU32 = AtomicU32::new(0);
+
+    /// Whether the window was minimized at the last `WM_SIZE`.
+    static WAS_ICONIC: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_radius(radius: f32) {
+        RADIUS_BITS.store(radius.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Record one `WM_SIZE` and rebuild the region when the window comes back
+    /// from minimized.
+    ///
+    /// gpui's viewport often reports the same size across a minimize/restore,
+    /// so the render-driven path may never re-run; without this, a region
+    /// built from minimized-window geometry — or a stale one — keeps clipping
+    /// the restored window with a wrong offset and one side disappears.
+    pub fn on_window_size(hwnd: Hwnd, wparam: usize) {
+        if wparam == SIZE_MINIMIZED {
+            WAS_ICONIC.store(true, Ordering::Relaxed);
+            return;
+        }
+        if WAS_ICONIC.swap(false, Ordering::Relaxed) {
+            let bits = RADIUS_BITS.load(Ordering::Relaxed);
+            // Safe inside the window procedure: this only touches Win32/GDI
+            // state, never the gpui objects the render loop holds.
+            unsafe { apply(hwnd, f32::from_bits(bits)) };
+        }
+    }
+
+    /// Rebuild the rounded region from the window's current geometry.
+    ///
+    /// `radius` is in device pixels; `0` hands the window back to Windows
+    /// with no region (the maximised state), so its own maximize/restore
+    /// keeps working. Skipped entirely while the window is minimized: a
+    /// minimized window's rectangle sits off-screen at -32000 and its client
+    /// size can read as zero, and a region built from that garbage clips the
+    /// restored window with a wrong offset — the missing-side bug. The
+    /// subclass rebuilds on restore instead.
+    pub unsafe fn apply(hwnd: Hwnd, radius: f32) {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return;
+            }
+            let mut rect = Rect::default();
+            let mut origin = Point::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return;
+            }
+            let mut client = Rect::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return;
+            }
+            // Where the client area starts inside the window rectangle:
+            // any non-client frame the system adds has to be clipped too.
+            let left = (origin.x - rect.left) as f32;
+            let top = (origin.y - rect.top) as f32;
+            let width = client.right;
+            let height = client.bottom;
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let diameter = (radius * 2.0).round() as i32;
+            if diameter <= 0 {
+                // Maximised: hand the window back to Windows with no region,
+                // so its own maximize/restore works. A region left over from
+                // the rounded frame can keep the restore button from doing
+                // anything when it is clicked.
+                SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                return;
+            }
+            let left = left.round() as i32;
+            let top = top.round() as i32;
+            let right = (left + width).max(left + 1);
+            let bottom = (top + height).max(top + 1);
+            let region = CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter);
+            if region.is_null() {
+                return;
+            }
+            if SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn install(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    type Hwnd = *mut c_void;
-    type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+    use native::*;
 
     const SUBCLASS_ID: usize = 0x53454558;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_SIZE: u32 = 0x0005;
     const HTLEFT: isize = 10;
     const HTRIGHT: isize = 11;
     const HTTOP: isize = 12;
@@ -34,36 +199,6 @@ pub fn install(window: &Window) {
     const HTBOTTOM: isize = 15;
     const HTBOTTOMLEFT: isize = 16;
     const HTBOTTOMRIGHT: isize = 17;
-
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[link(name = "comctl32")]
-    unsafe extern "system" {
-        fn SetWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize, data: usize) -> i32;
-        fn RemoveWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize) -> i32;
-        fn DefSubclassProc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
-        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
-        fn IsZoomed(hwnd: Hwnd) -> i32;
-        fn GetDpiForWindow(hwnd: Hwnd) -> u32;
-    }
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -88,6 +223,9 @@ pub fn install(window: &Window) {
             if message == WM_NCDESTROY {
                 RemoveWindowSubclass(hwnd, subclass_proc, id);
                 return DefSubclassProc(hwnd, message, wparam, lparam);
+            }
+            if message == WM_SIZE {
+                region::on_window_size(hwnd, wparam);
             }
             if message == WM_NCHITTEST && IsZoomed(hwnd) == 0 {
                 let mut point = Point {
@@ -139,48 +277,19 @@ pub fn install(_window: &Window) {}
 
 #[cfg(target_os = "windows")]
 pub fn apply_rounded_region(window: &Window, cx: &App, radius: f32) {
-    use std::ffi::c_void;
-
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    type Hwnd = *mut c_void;
-    type Hrgn = *mut c_void;
+    use native::Hwnd;
 
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
+    // Leave the painted antialiased curve inside the 1-bit native mask: a mask
+    // with a slightly smaller radius sits outside the painted arc, so it can
+    // never bite into the antialiased outline.
+    let scale = window.scale_factor();
+    let radius = ((radius - 2.0).max(0.0) * scale).max(0.0);
 
-    #[repr(C)]
-    #[derive(Default, Copy, Clone)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
-        fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
-        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
-        fn SetWindowRgn(hwnd: Hwnd, region: Hrgn, redraw: i32) -> i32;
-    }
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateRoundRectRgn(
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-            width: i32,
-            height: i32,
-        ) -> Hrgn;
-        fn DeleteObject(object: Hrgn) -> i32;
-    }
+    // Remember the radius so the resize subclass can rebuild the region after
+    // a restore, when the render-driven path may not re-run.
+    region::set_radius(radius);
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -188,59 +297,15 @@ pub fn apply_rounded_region(window: &Window, cx: &App, radius: f32) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
-    let hwnd = handle.hwnd.get() as Hwnd as isize;
-    // Leave the painted antialiased curve inside the 1-bit native mask: a mask
-    // with a slightly smaller radius sits outside the painted arc, so it can
-    // never bite into the antialiased outline.
-    let scale = window.scale_factor();
-    let radius = ((radius - 2.0).max(0.0) * scale).max(0.0);
+    let hwnd = handle.hwnd.get() as Hwnd;
 
     // Defer `SetWindowRgn`: Windows may synchronously dispatch layout/paint
     // messages, which would re-enter the application while it is borrowed.
+    // If the window is minimized by the time this runs, the region is left
+    // alone — the subclass rebuilds it from real geometry on restore.
     cx.foreground_executor()
         .spawn(async move {
-            let hwnd = hwnd as Hwnd;
-            unsafe {
-                let mut rect = Rect::default();
-                let mut origin = Point::default();
-                if GetWindowRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
-                    return;
-                }
-                let mut client = Rect::default();
-                if GetClientRect(hwnd, &mut client) == 0 {
-                    return;
-                }
-                // Where the client area starts inside the window rectangle:
-                // any non-client frame the system adds has to be clipped too.
-                let left = (origin.x - rect.left) as f32;
-                let top = (origin.y - rect.top) as f32;
-                let width = client.right;
-                let height = client.bottom;
-                if width <= 0 || height <= 0 {
-                    return;
-                }
-                let diameter = (radius * 2.0).round() as i32;
-                if diameter <= 0 {
-                    // Maximised: hand the window back to Windows with no region,
-                    // so its own maximize/restore works. A region left over from
-                    // the rounded frame can keep the restore button from doing
-                    // anything when it is clicked.
-                    SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
-                    return;
-                }
-                let left = left.round() as i32;
-                let top = top.round() as i32;
-                let right = (left + width).max(left + 1);
-                let bottom = (top + height).max(top + 1);
-                let region =
-                    CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter);
-                if region.is_null() {
-                    return;
-                }
-                if SetWindowRgn(hwnd, region, 1) == 0 {
-                    DeleteObject(region);
-                }
-            }
+            unsafe { region::apply(hwnd, radius) };
         })
         .detach();
 }
@@ -256,17 +321,11 @@ pub fn apply_rounded_region(_window: &Window, _cx: &App, _radius: f32) {}
 /// directly.
 #[cfg(target_os = "windows")]
 pub fn restore_window(window: &Window) {
-    use std::ffi::c_void;
-
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    type Hwnd = *mut c_void;
-    const SW_RESTORE: i32 = 9;
+    use native::Hwnd;
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> i32;
-    }
+    const SW_RESTORE: i32 = 9;
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -276,7 +335,7 @@ pub fn restore_window(window: &Window) {
     };
     let hwnd = handle.hwnd.get() as Hwnd;
     unsafe {
-        ShowWindowAsync(hwnd, SW_RESTORE);
+        native::ShowWindowAsync(hwnd, SW_RESTORE);
     }
 }
 
