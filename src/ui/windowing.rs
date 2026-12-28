@@ -67,6 +67,13 @@ mod native {
         pub fn IsIconic(hwnd: Hwnd) -> i32;
         pub fn GetDpiForWindow(hwnd: Hwnd) -> u32;
         pub fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> i32;
+        pub fn SetTimer(
+            hwnd: Hwnd,
+            id: usize,
+            ms: u32,
+            proc: Option<unsafe extern "system" fn(Hwnd, u32, usize, u32)>,
+        ) -> usize;
+        pub fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -87,11 +94,15 @@ mod native {
 /// render calls so the resize subclass can rebuild it after a restore.
 #[cfg(target_os = "windows")]
 mod region {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
     use super::native::*;
 
     const SIZE_MINIMIZED: usize = 1;
+    /// One-shot rebuild shortly after a restore: the first `WM_SIZE` can
+    /// arrive while the restore animation still reports transient geometry.
+    pub const REBUILD_TIMER: usize = 0x53455254;
+    const REBUILD_TIMER_MS: u32 = 400;
 
     /// The rounded radius to clip the window with, in device pixels. `0`
     /// means "no region" (the maximised state). The subclass re-applies it
@@ -100,9 +111,18 @@ mod region {
 
     /// Whether the window was minimized at the last `WM_SIZE`.
     static WAS_ICONIC: AtomicBool = AtomicBool::new(false);
+    /// `(width << 32 | height)` of the geometry the region was last built
+    /// from, so repeated size messages do not rebuild needlessly.
+    static LAST_GEO: AtomicU64 = AtomicU64::new(0);
+    /// `(left << 32 | top)` of that geometry's client offset.
+    static LAST_OFF: AtomicU64 = AtomicU64::new(0);
 
     pub fn set_radius(radius: f32) {
         RADIUS_BITS.store(radius.to_bits(), Ordering::Relaxed);
+    }
+
+    fn radius() -> f32 {
+        f32::from_bits(RADIUS_BITS.load(Ordering::Relaxed))
     }
 
     /// Record one `WM_SIZE` and rebuild the region when the window comes back
@@ -118,10 +138,63 @@ mod region {
             return;
         }
         if WAS_ICONIC.swap(false, Ordering::Relaxed) {
-            let bits = RADIUS_BITS.load(Ordering::Relaxed);
             // Safe inside the window procedure: this only touches Win32/GDI
             // state, never the gpui objects the render loop holds.
-            unsafe { apply(hwnd, f32::from_bits(bits)) };
+            unsafe {
+                apply(hwnd, radius(), true);
+                SetTimer(hwnd, REBUILD_TIMER, REBUILD_TIMER_MS, None);
+            }
+            return;
+        }
+        // Any other size change (resize, maximize, restore): converge the
+        // region even if gpui's render-driven path misses the change.
+        unsafe { rebuild_if_changed(hwnd) };
+    }
+
+    /// `WM_DPICHANGED` or the one-shot rebuild timer: rebuild unconditionally.
+    pub fn force_rebuild(hwnd: Hwnd) {
+        // Safe inside the window procedure: this only touches Win32/GDI state.
+        unsafe { apply(hwnd, radius(), true) };
+    }
+
+    /// Rebuild only when the live geometry differs from the last build.
+    unsafe fn rebuild_if_changed(hwnd: Hwnd) {
+        unsafe {
+            if let Some((width, height, left, top)) = geometry(hwnd) {
+                let geo = ((width as u64) << 32) | (height as u64);
+                let off = ((left as u64) << 32) | (top as u64);
+                if LAST_GEO.load(Ordering::Relaxed) == geo
+                    && LAST_OFF.load(Ordering::Relaxed) == off
+                {
+                    return;
+                }
+                apply(hwnd, radius(), false);
+            }
+        }
+    }
+
+    /// Live client size and client offset inside the window rectangle, or
+    /// `None` while unusable (minimized windows report off-screen garbage).
+    unsafe fn geometry(hwnd: Hwnd) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return None;
+            }
+            let mut rect = Rect::default();
+            let mut origin = Point::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return None;
+            }
+            let mut client = Rect::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return None;
+            }
+            let width = client.right;
+            let height = client.bottom;
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            Some((width, height, origin.x - rect.left, origin.y - rect.top))
         }
     }
 
@@ -134,27 +207,21 @@ mod region {
     /// size can read as zero, and a region built from that garbage clips the
     /// restored window with a wrong offset — the missing-side bug. The
     /// subclass rebuilds on restore instead.
-    pub unsafe fn apply(hwnd: Hwnd, radius: f32) {
+    ///
+    /// `force` rebuilds even when the geometry matches the last build (used
+    /// after a restore and on the rebuild timer, where a transient read may
+    /// have produced a wrong region at identical-looking geometry).
+    pub unsafe fn apply(hwnd: Hwnd, radius: f32, force: bool) {
         unsafe {
-            if IsIconic(hwnd) != 0 {
+            let Some((width, height, left, top)) = geometry(hwnd) else {
                 return;
-            }
-            let mut rect = Rect::default();
-            let mut origin = Point::default();
-            if GetWindowRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
-                return;
-            }
-            let mut client = Rect::default();
-            if GetClientRect(hwnd, &mut client) == 0 {
-                return;
-            }
-            // Where the client area starts inside the window rectangle:
-            // any non-client frame the system adds has to be clipped too.
-            let left = (origin.x - rect.left) as f32;
-            let top = (origin.y - rect.top) as f32;
-            let width = client.right;
-            let height = client.bottom;
-            if width <= 0 || height <= 0 {
+            };
+            let geo = ((width as u64) << 32) | (height as u64);
+            let off = ((left as u64) << 32) | (top as u64);
+            if !force
+                && LAST_GEO.load(Ordering::Relaxed) == geo
+                && LAST_OFF.load(Ordering::Relaxed) == off
+            {
                 return;
             }
             let diameter = (radius * 2.0).round() as i32;
@@ -164,10 +231,10 @@ mod region {
                 // the rounded frame can keep the restore button from doing
                 // anything when it is clicked.
                 SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                LAST_GEO.store(geo, Ordering::Relaxed);
+                LAST_OFF.store(off, Ordering::Relaxed);
                 return;
             }
-            let left = left.round() as i32;
-            let top = top.round() as i32;
             let right = (left + width).max(left + 1);
             let bottom = (top + height).max(top + 1);
             let region = CreateRoundRectRgn(left, top, right + 1, bottom + 1, diameter, diameter);
@@ -176,6 +243,9 @@ mod region {
             }
             if SetWindowRgn(hwnd, region, 1) == 0 {
                 DeleteObject(region);
+            } else {
+                LAST_GEO.store(geo, Ordering::Relaxed);
+                LAST_OFF.store(off, Ordering::Relaxed);
             }
         }
     }
@@ -191,6 +261,8 @@ pub fn install(window: &Window) {
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_SIZE: u32 = 0x0005;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_DPICHANGED: u32 = 0x02E0;
     const HTLEFT: isize = 10;
     const HTRIGHT: isize = 11;
     const HTTOP: isize = 12;
@@ -221,11 +293,19 @@ pub fn install(window: &Window) {
     ) -> isize {
         unsafe {
             if message == WM_NCDESTROY {
+                KillTimer(hwnd, region::REBUILD_TIMER);
                 RemoveWindowSubclass(hwnd, subclass_proc, id);
                 return DefSubclassProc(hwnd, message, wparam, lparam);
             }
             if message == WM_SIZE {
                 region::on_window_size(hwnd, wparam);
+            }
+            if message == WM_TIMER && wparam == region::REBUILD_TIMER {
+                KillTimer(hwnd, region::REBUILD_TIMER);
+                region::force_rebuild(hwnd);
+            }
+            if message == WM_DPICHANGED {
+                region::force_rebuild(hwnd);
             }
             if message == WM_NCHITTEST && IsZoomed(hwnd) == 0 {
                 let mut point = Point {
@@ -305,7 +385,7 @@ pub fn apply_rounded_region(window: &Window, cx: &App, radius: f32) {
     // alone — the subclass rebuilds it from real geometry on restore.
     cx.foreground_executor()
         .spawn(async move {
-            unsafe { region::apply(hwnd, radius) };
+            unsafe { region::apply(hwnd, radius, false) };
         })
         .detach();
 }
