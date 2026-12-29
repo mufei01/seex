@@ -5,10 +5,10 @@
 ;
 ; The release workflow can override AppVersion, SourceExe, SetupIcon and
 ; OutputDir with ISCC's /D switches, e.g.:
-;   ISCC.exe /DAppVersion=7.4.2 /DSourceExe=..\target\release\seex.exe installer\seex.iss
+;   ISCC.exe /DAppVersion=7.5.0 /DSourceExe=..\target\release\seex.exe installer\seex.iss
 
 #ifndef AppVersion
-  #define AppVersion "7.4.2"
+  #define AppVersion "7.5.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\seex.exe"
