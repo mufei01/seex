@@ -54,6 +54,9 @@ pub enum Page {
     /// The standalone LCSC model download page: the collected part numbers,
     /// each checked for an EasyEDA 3D model.
     Models,
+    /// Standalone Altium `.SchLib` version converter: drop a schematic library
+    /// in, see which format it is and write it out in another format.
+    AdConvert,
 }
 
 /// Which pane of the soldering-map settings panel is showing: the reference
@@ -204,6 +207,8 @@ pub enum FileDialogKind {
     PickSchLibFile,
     /// The footprint library file the viewer matches against.
     PickFootprintLibFile,
+    /// The `.SchLib` the AD version converter page reads.
+    PickAdLibraryFile,
     /// The folder the Models page downloads STEP files into.
     PickModelFolder,
     /// BOM export mode: choose the Excel workbook.
@@ -225,6 +230,7 @@ impl FileDialogKind {
                 | FileDialogKind::PickOlb
                 | FileDialogKind::PickSchLibFile
                 | FileDialogKind::PickFootprintLibFile
+                | FileDialogKind::PickAdLibraryFile
                 | FileDialogKind::PickBomExcel
                 | FileDialogKind::PickPcbFile
         )
@@ -411,6 +417,17 @@ pub struct SeexUi {
     pub cadence_bind_error: Option<String>,
     /// The schematic library file the viewer has picked; empty until one is.
     pub library_sch_path: String,
+    /// AD version converter page: the `.SchLib` the user dropped or picked.
+    pub ad_convert_path: String,
+    /// What `detect_schlib` said about `ad_convert_path`.
+    pub ad_convert_info: Option<crate::altium::version::SchlibVersionInfo>,
+    /// Target format the converter writes.
+    pub ad_convert_target: crate::altium::version::AdLibVersion,
+    /// Status line of the last detection/conversion attempt.
+    pub ad_convert_message: Option<String>,
+    pub ad_convert_ok: bool,
+    /// Where the last conversion was written.
+    pub ad_convert_output: Option<std::path::PathBuf>,
     /// The footprint library file matched against it; empty until one is.
     pub library_fp_path: String,
     /// The footprint library the schematic library's devices cascade into when
@@ -806,6 +823,12 @@ impl SeexUi {
             mono_family,
             cadence_bind_error: None,
             library_sch_path: String::new(),
+            ad_convert_path: String::new(),
+            ad_convert_info: None,
+            ad_convert_target: crate::altium::version::AdLibVersion::Modern,
+            ad_convert_message: None,
+            ad_convert_ok: false,
+            ad_convert_output: None,
             library_fp_path: String::new(),
             matched_footprint: None,
             library_show_footprints: false,
@@ -1457,6 +1480,14 @@ impl SeexUi {
                     .add_filter("Altium footprint library", &["PcbLib"])
                     .add_filter("KiCad footprint", &["kicad_mod"])
                     .pick_file(),
+                FileDialogKind::PickAdLibraryFile => {
+                    if let Some(name) = name {
+                        dialog = dialog.set_file_name(name);
+                    }
+                    dialog
+                        .add_filter("Altium schematic library", &["SchLib"])
+                        .pick_file()
+                }
                 FileDialogKind::PickBomExcel => {
                     if let Some(name) = name {
                         dialog = dialog.set_file_name(name);
@@ -1491,7 +1522,9 @@ impl SeexUi {
             FileDialogKind::PickBomOutputFolder => Some(InputSlot::BomOutputPath),
             FileDialogKind::PickPcbFile => Some(InputSlot::WavePcbPath),
             FileDialogKind::PickWaveOutputFolder => Some(InputSlot::WaveOutputPath),
-            FileDialogKind::PickSchLibFile | FileDialogKind::PickFootprintLibFile => None,
+            FileDialogKind::PickSchLibFile
+            | FileDialogKind::PickFootprintLibFile
+            | FileDialogKind::PickAdLibraryFile => None,
         }
     }
 
@@ -1515,6 +1548,7 @@ impl SeexUi {
             // start_at the file path itself: it takes the parent folder and
             // fills the name in.
             FileDialogKind::PickSchLibFile => self.library_sch_path.clone(),
+            FileDialogKind::PickAdLibraryFile => self.ad_convert_path.clone(),
             FileDialogKind::PickFootprintLibFile => {
                 if self.library_fp_path.trim().is_empty() {
                     self.library_sch_path.clone()
@@ -1551,6 +1585,7 @@ impl SeexUi {
                 let mut reload_bom = false;
                 let picked_pcb =
                     matches!(result.kind, FileDialogKind::PickPcbFile).then(|| path.clone());
+                let mut picked_ad_library: Option<String> = None;
                 if let Ok(mut state) = self.state.lock() {
                     match result.kind {
                         FileDialogKind::SaveCsv => {
@@ -1598,6 +1633,10 @@ impl SeexUi {
                         FileDialogKind::PickFootprintLibFile => {
                             open_library = Some((false, path.clone()));
                         }
+                        FileDialogKind::PickAdLibraryFile => {
+                            // Detected after the state lock is released.
+                            picked_ad_library = Some(path.clone());
+                        }
                         FileDialogKind::PickBomExcel => {
                             state.bom_excel_path = path.clone();
                             if let Some(parent) = std::path::Path::new(&path).parent()
@@ -1640,6 +1679,9 @@ impl SeexUi {
                 }
                 if let Some(picked_pcb) = picked_pcb {
                     self.wave_pcb_loaded_path = picked_pcb;
+                }
+                if let Some(picked_ad_library) = picked_ad_library {
+                    self.pick_ad_convert_file(std::path::Path::new(&picked_ad_library));
                 }
                 if let Some(error) = bind_error {
                     self.cadence_bind_error = error;
@@ -2035,6 +2077,11 @@ impl SeexUi {
                     .child(self.nav_item(Page::BomExport, locale::t("BOM", "BOM 导出"), cx))
                     .child(self.nav_item(Page::WaveBom, locale::t("PCB map", "焊接图"), cx))
                     .child(self.nav_item(Page::Libraries, locale::t("Libraries", "库查看"), cx))
+                    .child(self.nav_item(
+                        Page::AdConvert,
+                        locale::t("AD version", "AD 版本转换"),
+                        cx,
+                    ))
                     .child(self.nav_item(Page::Models, locale::t("3D models", "模型下载"), cx))
                     .child(self.nav_item(Page::Settings, locale::t("Settings", "设置"), cx)),
             )
@@ -2077,6 +2124,7 @@ impl SeexUi {
         let page = match self.page {
             Page::Monitor => self.monitor_page(window, cx),
             Page::Export => self.export_page(window, cx),
+            Page::AdConvert => self.ad_convert_page(window, cx),
             Page::BomExport => self.bom_export_page(window, cx),
             Page::WaveBom => self.wave_bom_page(window, cx),
             Page::Libraries => self.libraries_page(window, cx),
@@ -2403,6 +2451,14 @@ pub fn apply_config_to_state(config: &AppConfig, state: &mut MonitorState) {
     state.export_cadence_new_library = config.export.cadence_new_library;
     state.set_export_remove_model_logo(config.export.remove_model_logo);
     state.custom_sch_params = config.export.custom_sch_params.clone();
+    state.export_ad_version =
+        crate::altium::version::AdLibVersion::from_id(&config.export.ad_library_version)
+            .id()
+            .to_string();
+    state.bom_ad_version =
+        crate::altium::version::AdLibVersion::from_id(&config.export.bom_ad_library_version)
+            .id()
+            .to_string();
     state.bom_target = if config.export.bom_target.eq_ignore_ascii_case("kicad") {
         "kicad".to_string()
     } else {
@@ -2467,6 +2523,16 @@ pub fn snapshot_config(
             wave_pcb_path: state.wave_pcb_path.clone(),
             wave_output_path: state.wave_output_path.clone(),
             wave_bom: state.wave_bom.normalized(),
+            ad_library_version: crate::altium::version::AdLibVersion::from_id(
+                &state.export_ad_version,
+            )
+            .id()
+            .to_string(),
+            bom_ad_library_version: crate::altium::version::AdLibVersion::from_id(
+                &state.bom_ad_version,
+            )
+            .id()
+            .to_string(),
         },
         monitor: MonitorConfig {
             matched_save_path: state.matched_save_path.clone(),

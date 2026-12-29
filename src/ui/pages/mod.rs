@@ -2,6 +2,7 @@
 //! pages can live in their own files while sharing the single view entity that
 //! GPUI renders.
 
+pub mod ad_convert;
 pub mod bom_export;
 pub mod export;
 pub mod font;

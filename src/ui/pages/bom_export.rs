@@ -274,12 +274,13 @@ impl SeexUi {
             cx.notify();
             return;
         }
-        let (target, output_path, workbook_path, parallel) = match self.state.lock() {
+        let (target, output_path, workbook_path, parallel, ad_version) = match self.state.lock() {
             Ok(state) => (
                 state.bom_target.clone(),
                 state.bom_output_path.trim().to_string(),
                 state.bom_excel_path.trim().to_string(),
                 state.export_parallel,
+                crate::altium::version::AdLibVersion::from_id(&state.bom_ad_version),
             ),
             Err(_) => return,
         };
@@ -309,6 +310,7 @@ impl SeexUi {
                 .map(|state| state.export_remove_model_logo)
                 .unwrap_or(true),
             parallel,
+            ad_version,
         };
         bom_export::spawn_bom_export(Arc::clone(&self.bom_run), request);
         cx.notify();
@@ -319,7 +321,7 @@ impl SeexUi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (target, output_path, workbook_path) = self
+        let (target, output_path, workbook_path, ad_version) = self
             .state
             .lock()
             .map(|state| {
@@ -327,9 +329,17 @@ impl SeexUi {
                     state.bom_target.clone(),
                     state.bom_output_path.clone(),
                     state.bom_excel_path.clone(),
+                    crate::altium::version::AdLibVersion::from_id(&state.bom_ad_version),
                 )
             })
-            .unwrap_or_else(|_| ("altium".into(), String::new(), String::new()));
+            .unwrap_or_else(|_| {
+                (
+                    "altium".into(),
+                    String::new(),
+                    String::new(),
+                    crate::altium::version::AdLibVersion::default(),
+                )
+            });
         let run = self
             .bom_run
             .lock()
@@ -612,6 +622,63 @@ impl SeexUi {
                             )),
                     ),
             );
+        if target != "kicad" {
+            // BOM export writes Altium schematic libraries too; the same
+            // AD 8-15 / AD 16+ choice applies here.
+            path_panel = path_panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(SMALL))
+                            .text_color(theme::muted())
+                            .child(locale::t("AD library version:", "AD 库版本:")),
+                    )
+                    .child(components::selectable(
+                        "bom-ad-version-legacy",
+                        locale::t(
+                            "AD 8 – 15 (legacy format)",
+                            "AD 8 – 15（旧版格式）",
+                        ),
+                        ad_version == crate::altium::version::AdLibVersion::Legacy,
+                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            if let Ok(mut state) = this.state.lock() {
+                                state.bom_ad_version = "legacy".to_string();
+                            }
+                            this.mark_config_dirty();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(components::selectable(
+                        "bom-ad-version-modern",
+                        locale::t("AD 16+ (current format)", "AD 16 及以后（新版格式）"),
+                        ad_version == crate::altium::version::AdLibVersion::Modern,
+                        cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            if let Ok(mut state) = this.state.lock() {
+                                state.bom_ad_version = "modern".to_string();
+                            }
+                            this.mark_config_dirty();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .text_size(px(SMALL))
+                            .text_color(theme::muted())
+                            .child(locale::t(
+                                "AD 8-15 use MinorVersion 1 (legacy); AD 16 and later use MinorVersion 2 with UTF-8 parameters. Applies to the .SchLib files; .PcbLib is version-neutral.",
+                                "AD 8 至 AD 15 用 MinorVersion 1（旧版）；AD 16 及以后用带 UTF-8 参数的 MinorVersion 2。只影响 .SchLib；.PcbLib 各版本通用。",
+                            )),
+                    ),
+            );
+        }
         if let Some(message) = &import_message {
             let accent = if import_ok {
                 theme::success()

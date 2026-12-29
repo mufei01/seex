@@ -122,6 +122,14 @@ pub struct ExportConfig {
     /// preserve the exporter's previous behaviour.
     #[serde(default)]
     pub wave_bom: WaveBomOptions,
+    /// Altium `.SchLib` format for the ordinary export: `"legacy"` (AD 8 – 15,
+    /// MinorVersion 1) or `"modern"` (AD 16+, MinorVersion 2).
+    #[serde(default = "default_ad_library_version")]
+    pub ad_library_version: String,
+    /// The same choice for BOM export, kept separately so the two pages do not
+    /// overwrite each other's target version.
+    #[serde(default = "default_ad_library_version")]
+    pub bom_ad_library_version: String,
 }
 
 fn default_bom_target() -> String {
@@ -134,6 +142,10 @@ fn default_bom_output_path() -> String {
 
 fn default_wave_output_path() -> String {
     "soldering_map".to_string()
+}
+
+fn default_ad_library_version() -> String {
+    "modern".to_string()
 }
 
 impl Default for ExportConfig {
@@ -173,6 +185,8 @@ impl Default for ExportConfig {
             wave_pcb_path: String::new(),
             wave_output_path: default_wave_output_path(),
             wave_bom: WaveBomOptions::default(),
+            ad_library_version: default_ad_library_version(),
+            bom_ad_library_version: default_ad_library_version(),
         }
     }
 }

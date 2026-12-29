@@ -126,6 +126,8 @@
   <img src="imgs/versions-zh.svg" alt="支持的 EDA 版本：KiCad 9.0 ~ Latest、Altium Designer 23.x ~ Latest、Cadence SPB 25.1 ~ 26.1" width="900"/>
 </div>
 
+> **Altium 原理图库（`.SchLib`）版本选择与转换**：普通导出和 BOM 导出的 EDA 目标为 Altium 时，新增 **AD 库版本** 选项。经真实库验证，`.SchLib` 的格式分界在 **AD 16**：`AD 8 – 15（旧版格式）` 写出 `MINORVERSION=1`、无 `%UTF8%` 伴随参数的 `.SchLib`；`AD 16 及以后（新版格式）` 写出 `MINORVERSION=2` + `%UTF8%` 参数（AD 16、17、18、21 等均适用）。两种档位都按真实 AD 8–17 库的约定写引脚头的 `1` 标志、文件头 `UNIQUEID`（仅新版）和 `INDEXINSHEET`，不写旧版不认识的 `SystemFont` / `AllPinCount`。`.PcbLib` 在各 AD 版本间格式一致，不受该选项影响。顶部导航另新增 **AD 版本转换** 页：拖入（或浏览选择）一个 `.SchLib` 即可识别其格式版本（如 `5.0 / MinorVersion 1`）和元件数，选好目标版本后点击 **开始转换**，会在原文件旁生成带版本后缀的转换副本，原库不会被修改。极早期（没有 `MinorVersion`）的库也能识别并转换。
+
 ## 📋 BOM 导出模式与 PCB 焊接图
 
 顶部导航新增 **BOM 导出** 和 **焊接图** 两个功能页。

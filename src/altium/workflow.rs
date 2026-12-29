@@ -11,8 +11,9 @@ use crate::altium::footprint::build_pcblib_from_payload_with_model;
 use crate::altium::pcblib::{ModelData, PcbLibrary, scratch_step_path, write_pcblib};
 use crate::altium::schlib::{
     Component, SchlibMetadata, SchlibParameter,
-    build_component_from_payload_with_metadata_and_color, write_schlib,
+    build_component_from_payload_with_metadata_and_color, write_schlib_with_version,
 };
+use crate::altium::version::AdLibVersion;
 use crate::custom_params::CustomSchParams;
 use crate::error::{AppError, Result};
 use crate::lceda::{LcedaClient, SearchItem};
@@ -420,6 +421,7 @@ pub async fn export_schlib(
         0x68380B,
         0xE0FFFF,
         &CustomSchParams::default(),
+        AdLibVersion::Modern,
     )
     .await
 }
@@ -433,6 +435,7 @@ pub async fn export_schlib_with_options(
     stroke_color_bgr: i32,
     fill_color_bgr: i32,
     custom: &CustomSchParams,
+    version: AdLibVersion,
 ) -> Result<PathBuf> {
     fs::create_dir_all(out_dir)?;
     let symbol_uuid = item
@@ -478,7 +481,7 @@ pub async fn export_schlib_with_options(
         custom,
         None,
     )?;
-    write_schlib(&component, &out_file)?;
+    write_schlib_with_version(&component, &out_file, version)?;
     Ok(out_file)
 }
 

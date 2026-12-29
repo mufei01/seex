@@ -96,6 +96,10 @@ pub struct MonitorState {
     pub bom_target: String,
     pub bom_excel_path: String,
     pub bom_output_path: String,
+    /// Altium `.SchLib` format for the ordinary export and for BOM export
+    /// (`"legacy"` = AD 8 – 15, `"modern"` = AD 16+).
+    pub export_ad_version: String,
+    pub bom_ad_version: String,
     /// Standalone soldering-map page: PCB file and output folder.
     pub wave_pcb_path: String,
     pub wave_output_path: String,
@@ -152,6 +156,8 @@ impl MonitorState {
             bom_target: "altium".to_string(),
             bom_excel_path: String::new(),
             bom_output_path: "bom_export".to_string(),
+            export_ad_version: "modern".to_string(),
+            bom_ad_version: "modern".to_string(),
             wave_pcb_path: String::new(),
             wave_output_path: "soldering_map".to_string(),
             wave_bom: WaveBomOptions::default(),

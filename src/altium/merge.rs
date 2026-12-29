@@ -11,6 +11,7 @@ use flate2::read::ZlibDecoder;
 
 use super::pcblib::{ModelData, PcbLibrary, write_pcblib};
 use super::schlib::Component;
+use super::version::{AdLibVersion, reencode_component_data};
 use crate::error::{AppError, Result};
 
 const PCBLIB_LIBRARY_DATA_TEMPLATE: &str = include_str!("pcblib_library_data_template.txt");
@@ -22,6 +23,8 @@ pub(crate) struct SchlibRecord {
     pub(crate) header_part_count: usize,
     pub(crate) weight: usize,
     pub(crate) identity: Option<String>,
+    /// The `.SchLib` layout `data` is currently written in.
+    pub(crate) data_version: AdLibVersion,
     pub(crate) data: Vec<u8>,
 }
 
@@ -348,6 +351,14 @@ pub(crate) fn read_schlib_records(path: &Path) -> Result<Vec<SchlibRecord>> {
     let mut compound = CompoundFile::open(file)?;
     let header = read_stream_bytes(&mut compound, "/FileHeader")?;
     let header_pairs = first_schlib_param_block_pairs(&header, "SchLib file header")?;
+    // The minor version says which pin layout every record of this library is
+    // in. Extremely old libraries without one use the legacy-era layouts.
+    let data_version = match param_value(&header_pairs, "MINORVERSION")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+    {
+        Some(2..) => AdLibVersion::Modern,
+        _ => AdLibVersion::Legacy,
+    };
     let count = parse_usize_param(&header_pairs, "COMPCOUNT").unwrap_or(0);
     let names: Vec<String> = (0..count)
         .filter_map(|index| param_value(&header_pairs, &format!("LIBREF{index}")))
@@ -366,21 +377,48 @@ pub(crate) fn read_schlib_records(path: &Path) -> Result<Vec<SchlibRecord>> {
             "Data",
         )?;
         let data = read_stream_bytes(&mut compound, &format!("/{section_key}/Data"))?;
-        records.push(parse_schlib_record(name, data)?);
+        let mut record = parse_schlib_record(name, data)?;
+        record.data_version = data_version;
+        records.push(record);
     }
     Ok(records)
 }
 
 pub(crate) fn write_schlib_records(records: &[SchlibRecord], output_path: &Path) -> Result<()> {
+    write_schlib_records_with_version(records, output_path, AdLibVersion::Modern)
+}
+
+/// Writes the records as an `.SchLib` of `version`.
+///
+/// Records built by seex carry the modern layout while records read from an
+/// older library keep theirs; each record knows which layout it is in and is
+/// re-encoded to the target before it is written. A merged library therefore
+/// always comes out in one consistent format, whichever sources it was made
+/// from.
+pub(crate) fn write_schlib_records_with_version(
+    records: &[SchlibRecord],
+    output_path: &Path,
+    version: AdLibVersion,
+) -> Result<()> {
     if records.is_empty() {
         return Err(AppError::Other(
             "cannot write empty SchLib library".to_string(),
         ));
     }
 
-    let sections = collect_sections(records.iter().map(|record| record.name.as_str()));
+    // A legacy header has no %UTF8% companion, so a non-ANSI component name is
+    // visible there as its entity-escaped form. The storage names and the
+    // SectionKeys table follow that visible name so the file reads back.
+    let visible_names: Vec<String> = records
+        .iter()
+        .map(|record| match version {
+            AdLibVersion::Modern => record.name.clone(),
+            AdLibVersion::Legacy => super::version::legacy_visible_text(&record.name),
+        })
+        .collect();
+    let sections = collect_sections(visible_names.iter().map(String::as_str));
     let section_pairs =
-        collect_section_key_pairs(records.iter().map(|record| record.name.as_str()), &sections);
+        collect_section_key_pairs(visible_names.iter().map(String::as_str), &sections);
     let file = File::create(output_path)
         .map_err(|e| crate::text_export::io_error("write library", output_path, e))?;
     let mut compound = CompoundFile::create(file)?;
@@ -388,7 +426,7 @@ pub(crate) fn write_schlib_records(records: &[SchlibRecord], output_path: &Path)
     write_stream(
         &mut compound,
         "/FileHeader",
-        &schlib_file_header_bytes(records),
+        &schlib_file_header_bytes_for(records, version),
     )?;
     if !section_pairs.is_empty() {
         write_stream(
@@ -399,7 +437,8 @@ pub(crate) fn write_schlib_records(records: &[SchlibRecord], output_path: &Path)
     }
     for (record, section_key) in records.iter().zip(sections.iter()) {
         compound.create_storage(&format!("/{section_key}/"))?;
-        write_stream(&mut compound, &format!("/{section_key}/Data"), &record.data)?;
+        let (data, _) = reencode_component_data(&record.data, record.data_version, version)?;
+        write_stream(&mut compound, &format!("/{section_key}/Data"), &data)?;
     }
     write_stream(&mut compound, "/Storage", &schlib_storage_bytes())?;
     compound.flush()?;
@@ -761,7 +800,12 @@ pub(crate) fn save_schlib_device(
 
     record.data = updated;
     record.description = description.to_string();
-    write_schlib_records(&records, path)
+    // Keep the library in the format it was opened in: an old AD16 library
+    // must not be silently rewritten in the MinorVersion 2 layout it cannot read.
+    let version = super::version::detect_schlib(path)
+        .map(|info| info.version)
+        .unwrap_or(AdLibVersion::Modern);
+    write_schlib_records_with_version(&records, path, version)
 }
 
 /// Removes one device from a `.SchLib`; the header is rebuilt around the rest.
@@ -780,7 +824,10 @@ pub(crate) fn delete_schlib_device(path: &Path, name: &str) -> Result<()> {
             "a SchLib cannot be emptied — delete the file instead".to_string(),
         ));
     }
-    write_schlib_records(&records, path)
+    let version = super::version::detect_schlib(path)
+        .map(|info| info.version)
+        .unwrap_or(AdLibVersion::Modern);
+    write_schlib_records_with_version(&records, path, version)
 }
 
 /// Reads every footprint of one `.PcbLib` with its parameter rows.
@@ -1119,6 +1166,7 @@ fn parse_schlib_record(name: String, data: Vec<u8>) -> Result<SchlibRecord> {
         header_part_count,
         weight: blocks.len(),
         identity,
+        data_version: AdLibVersion::Modern,
         data,
     })
 }
@@ -1613,12 +1661,16 @@ fn write_stream(compound: &mut CompoundFile<File>, path: &str, data: &[u8]) -> s
 }
 
 fn schlib_file_header_bytes(records: &[SchlibRecord]) -> Vec<u8> {
+    schlib_file_header_bytes_for(records, AdLibVersion::Modern)
+}
+
+fn schlib_file_header_bytes_for(records: &[SchlibRecord], version: AdLibVersion) -> Vec<u8> {
     let mut writer = SchWriter::default();
-    let mut params = SchParams::default();
-    params.push(
-        "HEADER",
-        "Protel for Windows - Schematic Library Editor Binary File Version 5.0",
-    );
+    let mut params = match version {
+        AdLibVersion::Modern => SchParams::default(),
+        AdLibVersion::Legacy => SchParams::without_utf8_companions(),
+    };
+    params.push("HEADER", super::version::SCHLIB_HEADER);
     params.push(
         "WEIGHT",
         records
@@ -1627,26 +1679,36 @@ fn schlib_file_header_bytes(records: &[SchlibRecord]) -> Vec<u8> {
             .sum::<usize>()
             .to_string(),
     );
-    params.push("MINORVERSION", "2");
+    params.push("MINORVERSION", version.minor_version().to_string());
+    if version == AdLibVersion::Modern {
+        // Real MinorVersion 2 libraries (AD 16 and later) carry this file-level
+        // id; the MinorVersion 1 libraries (AD 8 - 15) do not.
+        let seed = records
+            .iter()
+            .map(|record| record.name.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        params.push("UNIQUEID", super::version::stable_file_id(&seed));
+    }
     params.push("FONTIDCOUNT", "1");
     params.push("SIZE1", "10");
     params.push("FONTNAME1", "Times New Roman");
     params.push("USEMBCS", "T");
     params.push("ISBOC", "T");
     params.push("SHEETSTYLE", "9");
-    params.push("SYSTEMFONT", "1");
+    // `SYSTEMFONT` only exists in newer headers; AD 8 - 17 files omit it.
     params.push("BORDERON", "T");
-    params.push("SHEETNUMBERSPACESIZE", "12");
+    params.push("SHEETNUMBERSPACESIZE", "4");
     params.push("AREACOLOR", "16317695");
     params.push("SNAPGRIDON", "T");
     params.push("SNAPGRIDSIZE", "10");
     params.push("VISIBLEGRIDON", "T");
     params.push("VISIBLEGRIDSIZE", "10");
-    params.push("CUSTOMX", "18000");
-    params.push("CUSTOMY", "18000");
+    params.push("CUSTOMX", "2000");
+    params.push("CUSTOMY", "2000");
     params.push("USECUSTOMSHEET", "T");
     params.push("REFERENCEZONESON", "T");
-    params.push("DISPLAY_UNIT", "0");
+    params.push("DISPLAY_UNIT", "4");
     params.push("COMPCOUNT", records.len().to_string());
     for (index, record) in records.iter().enumerate() {
         params.push(format!("LIBREF{index}"), &record.name);
@@ -1783,28 +1845,50 @@ fn pcblib_models_data_bytes(models: &[PcblibModelRecord]) -> Vec<u8> {
     writer.into_inner()
 }
 
-#[derive(Debug, Default)]
-struct SchParams(Vec<(String, String)>);
+struct SchParams {
+    pairs: Vec<(String, String)>,
+    /// Write the `%UTF8%key=…` companion for values outside Windows-1252
+    /// (AD 16+). Legacy targets only keep the ANSI/entity fallback.
+    utf8_companions: bool,
+}
+
+impl Default for SchParams {
+    fn default() -> Self {
+        Self {
+            pairs: Vec::new(),
+            utf8_companions: true,
+        }
+    }
+}
 
 impl SchParams {
+    /// Parameters for a legacy (MinorVersion 1) header: no `%UTF8%` companions.
+    fn without_utf8_companions() -> Self {
+        Self {
+            pairs: Vec::new(),
+            utf8_companions: false,
+        }
+    }
+
     fn push(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.0.push((key.into(), value.into()));
+        self.pairs.push((key.into(), value.into()));
     }
 
     fn as_string(&self) -> String {
         let mut text = String::new();
-        for (key, value) in &self.0 {
-            text.push('|');
-            text.push_str(key);
-            text.push('=');
-            text.push_str(value);
-            if requires_utf8_parameter(value) {
+        for (key, value) in &self.pairs {
+            // Altium writes the %UTF8% companion before its ANSI fallback.
+            if self.utf8_companions && requires_utf8_parameter(value) {
                 text.push('|');
                 text.push_str("%UTF8%");
                 text.push_str(key);
                 text.push('=');
                 text.push_str(&encode_utf8_parameter_value(value));
             }
+            text.push('|');
+            text.push_str(key);
+            text.push('=');
+            text.push_str(value);
         }
         text
     }

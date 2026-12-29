@@ -949,10 +949,7 @@ impl Params {
     fn as_string(&self) -> String {
         let mut text = String::new();
         for (key, value) in &self.0 {
-            text.push('|');
-            text.push_str(key);
-            text.push('=');
-            text.push_str(value);
+            // Altium writes the %UTF8% companion before its ANSI fallback.
             if requires_utf8_parameter(value) {
                 text.push('|');
                 text.push_str("%UTF8%");
@@ -960,6 +957,10 @@ impl Params {
                 text.push('=');
                 text.push_str(&encode_utf8_parameter_value(value));
             }
+            text.push('|');
+            text.push_str(key);
+            text.push('=');
+            text.push_str(value);
         }
         text
     }

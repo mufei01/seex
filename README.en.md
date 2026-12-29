@@ -126,6 +126,8 @@
   <img src="imgs/versions.svg" alt="Supported EDA versions: KiCad 9.0 ~ Latest, Altium Designer 23.x ~ Latest, Cadence SPB 25.1 ~ 26.1" width="900"/>
 </div>
 
+> **Altium schematic library (`.SchLib`) version selection and conversion**: when the EDA target of the ordinary export or BOM export is Altium, a new **AD library version** option picks the format. Verified against real libraries, the format split is at **AD 16**: `AD 8 – 15 (legacy format)` writes `MINORVERSION=1` with no `%UTF8%` companion parameters; `AD 16+ (current format)` writes `MINORVERSION=2` with `%UTF8%` parameters (covers AD 16, 17, 18, 21 and later). Both profiles follow what real AD 8–17 libraries write: the pin header flag byte is `1`, the file-level `UNIQUEID` is written for the newer profile only, `INDEXINSHEET` is present, and the newer-only `SystemFont` / `AllPinCount` parameters are omitted. `.PcbLib` is the same across AD versions and is unaffected. A new **AD version** page in the top bar accepts a dropped (or browsed) `.SchLib`, reports its format version (for example `5.0 / MinorVersion 1`) and component count, and writes a converted copy with a version suffix next to the source when **Convert** is pressed; the original is left untouched. Very old libraries without `MinorVersion` are detected and converted too.
+
 ## 📖 Project History
 
 <div align="center">

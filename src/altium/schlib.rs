@@ -12,6 +12,8 @@ use serde_json::Value;
 use crate::error::Result;
 use crate::util::nested_string;
 
+use super::version::AdLibVersion;
+
 const WHITE_BGR: i32 = 0xFFFFFF;
 /// The fill colour that means "no colour at all": the symbol keeps its outline
 /// and the body comes out transparent, whatever colour the source shape asked
@@ -1080,11 +1082,40 @@ pub fn write_schlib(component: &Component, output_path: &Path) -> Result<()> {
     write_schlib_library(std::slice::from_ref(component), output_path)
 }
 
+/// Writes one component as an `.SchLib` of `version`.
+pub fn write_schlib_with_version(
+    component: &Component,
+    output_path: &Path,
+    version: AdLibVersion,
+) -> Result<()> {
+    write_schlib_library_with_version(std::slice::from_ref(component), output_path, version)
+}
+
 pub fn write_schlib_library(components: &[Component], output_path: &Path) -> Result<()> {
+    write_schlib_library_with_version(components, output_path, AdLibVersion::Modern)
+}
+
+/// Writes a component library in `version`.
+///
+/// The modern writer below is kept as it was. Legacy targets reuse the record
+/// writer in `altium::merge`, which downgrades the header, the text parameters
+/// and the binary pin records together.
+pub fn write_schlib_library_with_version(
+    components: &[Component],
+    output_path: &Path,
+    version: AdLibVersion,
+) -> Result<()> {
     if components.is_empty() {
         return Err(crate::error::AppError::Other(
             "cannot write empty SchLib library".to_string(),
         ));
+    }
+    if version != AdLibVersion::Modern {
+        let records = components
+            .iter()
+            .map(super::merge::schlib_record_from_component)
+            .collect::<Result<Vec<_>>>()?;
+        return super::merge::write_schlib_records_with_version(&records, output_path, version);
     }
 
     let sections = collect_sections(components);
@@ -1175,12 +1206,16 @@ fn write_stream(
 fn file_header_bytes(components: &[Component]) -> Vec<u8> {
     let mut writer = common::BinaryWriter::default();
     let mut params = common::Params::default();
-    params.push(
-        "HEADER",
-        "Protel for Windows - Schematic Library Editor Binary File Version 5.0",
-    );
+    params.push("HEADER", super::version::SCHLIB_HEADER);
     params.push("WEIGHT", schlib_weight(components).to_string());
     params.push("MINORVERSION", "2");
+    // Real MinorVersion 2 libraries (AD 16 and later) carry a file-level id.
+    let seed = components
+        .iter()
+        .map(|component| component.name.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    params.push("UNIQUEID", super::version::stable_file_id(&seed));
     params.push("FONTIDCOUNT", "1");
     // The library's default text size, in points. It has to stay at 10: some Altium
     // versions show a smaller value as 4pt, and the merged-library writer
@@ -1190,19 +1225,19 @@ fn file_header_bytes(components: &[Component]) -> Vec<u8> {
     params.push("USEMBCS", "T");
     params.push("ISBOC", "T");
     params.push("SHEETSTYLE", "9");
-    params.push("SYSTEMFONT", "1");
+    // `SYSTEMFONT` only exists in newer headers; AD 8 - 17 files omit it.
     params.push("BORDERON", "T");
-    params.push("SHEETNUMBERSPACESIZE", "12");
+    params.push("SHEETNUMBERSPACESIZE", "4");
     params.push("AREACOLOR", "16317695");
     params.push("SNAPGRIDON", "T");
     params.push("SNAPGRIDSIZE", "10");
     params.push("VISIBLEGRIDON", "T");
     params.push("VISIBLEGRIDSIZE", "10");
-    params.push("CUSTOMX", "18000");
-    params.push("CUSTOMY", "18000");
+    params.push("CUSTOMX", "2000");
+    params.push("CUSTOMY", "2000");
     params.push("USECUSTOMSHEET", "T");
     params.push("REFERENCEZONESON", "T");
-    params.push("DISPLAY_UNIT", "0");
+    params.push("DISPLAY_UNIT", "4");
     params.push("COMPCOUNT", components.len().to_string());
     for (index, component) in components.iter().enumerate() {
         params.push(format!("LIBREF{index}"), &component.name);
@@ -1262,6 +1297,7 @@ fn component_data_bytes(component: &Component) -> Vec<u8> {
     params.push("COMPONENTDESCRIPTION", &component.description);
     params.push("PARTCOUNT", (component.part_count + 1).to_string());
     params.push("DISPLAYMODECOUNT", "1");
+    params.push("INDEXINSHEET", "-1");
     params.push("OWNERPARTID", "-1");
     params.push("CURRENTPARTID", "1");
     params.push("LIBRARYPATH", "*");
@@ -1273,9 +1309,6 @@ fn component_data_bytes(component: &Component) -> Vec<u8> {
     params.push("COLOR", "128");
     params.push("PARTIDLOCKED", "T");
     params.push("DESIGNITEMID", &component.name);
-    if !component.pins.is_empty() {
-        params.push("ALLPINCOUNT", component.pins.len().to_string());
-    }
     writer.write_cstring_param_block(&params);
     for (index, rect) in component.rectangles.iter().enumerate() {
         let mut p = common::Params::default();
@@ -1393,7 +1426,8 @@ fn component_data_bytes(component: &Component) -> Vec<u8> {
             w.write_u8(0);
             w.write_u8(0);
             w.write_pascal_short_string("");
-            w.write_u8(0);
+            // Offset 13: unknown flag byte; every AD 8 - 17 pin record uses 1.
+            w.write_u8(1);
             w.write_u8(4);
             w.write_u8(pin_conglomerate(pin));
             w.write_i16(common::dxp_i16(pin.length_raw));
@@ -2146,7 +2180,9 @@ mod tests {
         assert_eq!(component.schlib_name(), "ME2808A22M3G");
         let data = String::from_utf8_lossy(&component.schlib_data_bytes()).into_owned();
         assert!(data.contains("|LIBREFERENCE=ME2808A22M3G|"));
-        assert!(data.contains("|DESIGNITEMID=ME2808A22M3G|"));
+        // DESIGNITEMID is the last parameter of the component record, as in
+        // authentic AD 8-17 libraries (no trailing pipe after the last value).
+        assert!(data.contains("|DESIGNITEMID=ME2808A22M3G"));
     }
 
     #[test]

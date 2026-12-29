@@ -9,6 +9,7 @@
 use gpui::*;
 use gpui_component::scroll::ScrollableElement;
 
+use crate::altium::version::AdLibVersion;
 use crate::ui::app::{ColorSlot, FileDialogKind, HintArea, InputSlot, PathField, SeexUi};
 use crate::ui::files::open_folder;
 use crate::ui::locale::Lang;
@@ -470,6 +471,7 @@ impl SeexUi {
                 // This page has one logo switch for every target.
                 cadence_keep_model_logo: !state.export_remove_model_logo,
                 cadence_new_library: state.export_cadence_new_library,
+                ad_version: AdLibVersion::from_id(&state.export_ad_version),
             }
         };
         crate::exporter::spawn_export(std::sync::Arc::clone(&self.state), request);
@@ -780,7 +782,17 @@ impl SeexUi {
     }
 
     fn export_settings_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (target, mode, merge, append, continue_on_error, force, english, remove_logo) = self
+        let (
+            target,
+            mode,
+            merge,
+            append,
+            continue_on_error,
+            force,
+            english,
+            remove_logo,
+            ad_version,
+        ) = self
             .state
             .lock()
             .map(|state| {
@@ -797,6 +809,7 @@ impl SeexUi {
                     state.export_force,
                     state.export_lcsc_english,
                     state.export_remove_model_logo,
+                    AdLibVersion::from_id(&state.export_ad_version),
                 )
             })
             .unwrap_or_default();
@@ -1078,6 +1091,69 @@ impl SeexUi {
                 locale::t("Defaults are saved automatically.", "设置会自动保存。"),
             ))
             .child(target_row);
+
+        if target != "kicad" && target != "cadence" {
+            // Altium's schematic library generation changed at AD 16: AD 8-15
+            // write MinorVersion 1 (no UTF-8 parameters), AD 16 and later write
+            // MinorVersion 2. Older AD crashes on the newer layout, so the
+            // export has to say which format it writes. PcbLib is version-neutral.
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.0))
+                    .w_full()
+                    .child(components::fixed_label(locale::t(
+                        "AD library version:",
+                        "AD 库版本:",
+                    )))
+                    .child(components::hint(
+                        components::selectable(
+                            "ad-version-legacy",
+                            locale::t(
+                            "AD 8 – 15 (legacy format)",
+                            "AD 8 – 15（旧版格式）",
+                            ),
+                            ad_version == AdLibVersion::Legacy,
+                            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                if let Ok(mut state) = this.state.lock() {
+                                    state.export_ad_version = "legacy".to_string();
+                                }
+                                this.mark_config_dirty();
+                                cx.notify();
+                            }),
+                        ),
+                        locale::t(
+                            "Legacy SchLib format (MinorVersion 1, no UTF-8 parameters). Use this for AD 8 - AD 15 (and older).",
+                            "旧版 SchLib 格式（MinorVersion 1，无 UTF-8 参数）。AD 8 至 AD 15（及更早）请选这个。",
+                        ),
+                        HintArea::ExportToggles,
+                        cx,
+                    ))
+                    .child(components::hint(
+                        components::selectable(
+                            "ad-version-modern",
+                            locale::t("AD 16+ (current format)", "AD 16 及以后（新版格式）"),
+                            ad_version == AdLibVersion::Modern,
+                            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                if let Ok(mut state) = this.state.lock() {
+                                    state.export_ad_version = "modern".to_string();
+                                }
+                                this.mark_config_dirty();
+                                cx.notify();
+                            }),
+                        ),
+                        locale::t(
+                            "Current SchLib format (MinorVersion 2) with UTF-8 parameters; for AD 16 and later (AD 16, 17, 18, 21 …). PcbLib is the same in every version.",
+                            "新版 SchLib 格式（MinorVersion 2，含 UTF-8 参数），适用于 AD 16 及以后（AD 16、17、18、21…）。PcbLib 各版本通用。",
+                        ),
+                        HintArea::ExportToggles,
+                        cx,
+                    )),
+            );
+        }
 
         if target != "kicad" && target != "cadence" {
             // The fill can be "no colour", so its palette leads with the

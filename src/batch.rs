@@ -13,10 +13,11 @@ use crate::altium::footprint::build_pcblib_from_payload_with_model;
 use crate::altium::merge::{
     PcblibRecordLibrary, SchlibRecord, normalize_lcsc_id, pcblib_records_from_library,
     read_pcblib_records, read_schlib_records, schlib_record_from_component, write_pcblib_records,
-    write_schlib_records,
+    write_schlib_records_with_version,
 };
 use crate::altium::pcblib::{PcbLibrary, scratch_payload_path, write_pcblib};
 use crate::altium::schlib::NO_FILL_BGR;
+use crate::altium::version::AdLibVersion;
 use crate::altium::workflow::{
     build_schlib_component_from_detail_with_color, export_pcblib, export_schlib_with_options,
     load_placed_step_for_pcblib, resolved_footprint_name, step_model_candidates,
@@ -51,6 +52,8 @@ pub struct BatchOptions {
     pub progress: Option<ExportProgressCallback>,
     /// User-set schematic library parameters applied before the export runs.
     pub custom: CustomSchParams,
+    /// Which Altium `.SchLib` format the schematic libraries are written in.
+    pub ad_version: AdLibVersion,
 }
 
 /// The Altium colour integer for a configured `#RRGGBB`.
@@ -598,7 +601,7 @@ async fn export_batch_merged_fresh(
                 "cannot write merged SchLib without any components".to_string(),
             ));
         }
-        write_schlib_records(&schlib_records, &schlib_path)?;
+        write_schlib_records_with_version(&schlib_records, &schlib_path, options.ad_version)?;
         summary.generated_files.push(schlib_path);
     }
     if targets.pcblib {
@@ -722,6 +725,7 @@ async fn export_batch_merged_append(
             &pcblib_library,
             &schlib_path,
             &pcblib_path,
+            options.ad_version,
             &mut summary,
         )?;
     }
@@ -774,6 +778,7 @@ fn write_merged_outputs(
     pcblib_library: &PcblibRecordLibrary,
     schlib_path: &Path,
     pcblib_path: &Path,
+    version: AdLibVersion,
     summary: &mut BatchSummary,
 ) -> Result<()> {
     if targets.schlib {
@@ -783,7 +788,7 @@ fn write_merged_outputs(
             ));
         }
         make_writable(schlib_path)?;
-        write_schlib_records(schlib_records, schlib_path)?;
+        write_schlib_records_with_version(schlib_records, schlib_path, version)?;
         summary.generated_files.push(schlib_path.to_path_buf());
     }
     if targets.pcblib {
@@ -1355,6 +1360,7 @@ async fn export_component(
             color_bgr(options.schematic_stroke_color),
             fill_bgr(options.schematic_fill_color),
             &options.custom,
+            options.ad_version,
         )
         .await?;
     }
@@ -1441,8 +1447,8 @@ fn format_elapsed(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BatchOptions, BatchProgress, ExportTargets, format_elapsed, make_writable, parse_lcsc_ids,
-        reject_existing_merged_outputs, resolve_library_name,
+        AdLibVersion, BatchOptions, BatchProgress, ExportTargets, format_elapsed, make_writable,
+        parse_lcsc_ids, reject_existing_merged_outputs, resolve_library_name,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -1507,6 +1513,7 @@ mod tests {
             models: Default::default(),
             progress: None,
             custom: Default::default(),
+            ad_version: AdLibVersion::Modern,
         };
 
         assert_eq!(resolve_library_name(&options), "ids");

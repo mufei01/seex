@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::altium::pcblib::write_pcblib;
-use crate::altium::schlib::write_schlib;
+use crate::altium::schlib::write_schlib_with_version;
+use crate::altium::version::AdLibVersion;
 use crate::altium::workflow::{
     build_pcblib_library_from_detail, build_schlib_component_from_detail_with_color,
     step_model_candidates,
@@ -593,6 +594,8 @@ pub struct BomExportRequest {
     pub remove_model_logo: bool,
     /// Maximum number of BOM rows fetched and exported at the same time.
     pub parallel: usize,
+    /// Altium `.SchLib` format version for the schematic libraries.
+    pub ad_version: AdLibVersion,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1536,7 +1539,8 @@ async fn export_altium_bom_libraries(
                 Err(error) => ArtifactOutcome::failed(format!("生成原理图库失败：{error}")),
                 Ok(component) => {
                     let schematic_path = schematic_dir.join(format!("{library}.SchLib"));
-                    match write_schlib(&component, &schematic_path) {
+                    match write_schlib_with_version(&component, &schematic_path, request.ad_version)
+                    {
                         Ok(()) => ArtifactOutcome::exported(),
                         Err(error) => ArtifactOutcome::failed(format!(
                             "写入 {} 失败：{error}",
@@ -2124,7 +2128,7 @@ mod tests {
         // The Unicode component name and Description also survive a full
         // SchLib write/read round trip.
         let path = temp_path("unicode-schlib");
-        write_schlib(&component, &path).unwrap();
+        write_schlib_with_version(&component, &path, AdLibVersion::Modern).unwrap();
         let records = crate::altium::merge::read_schlib_records(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].name, row.design_item_id);
@@ -2299,6 +2303,7 @@ mod tests {
             schematic_fill_color: None,
             remove_model_logo: true,
             parallel: 1,
+            ad_version: AdLibVersion::Modern,
         };
         let key = bom_status_key(
             &request.workbook_path,
@@ -2409,6 +2414,7 @@ mod tests {
             schematic_fill_color: Some([255, 255, 224]),
             remove_model_logo: true,
             parallel: 2,
+            ad_version: AdLibVersion::Modern,
         };
         let lceda = LcedaClient::new();
         let lcsc = LcscClient::new();

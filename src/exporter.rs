@@ -1,3 +1,4 @@
+use crate::altium::version::AdLibVersion;
 use crate::altium::workflow::download_step;
 use crate::batch::{BatchOptions, BatchSummary, export_batch};
 use crate::cadence::{
@@ -56,6 +57,8 @@ pub struct ExportRequest {
     pub remove_model_logo: bool,
     /// User-set schematic library parameters applied before the export runs.
     pub custom_sch_params: CustomSchParams,
+    /// Altium `.SchLib` format version for Altium exports.
+    pub ad_version: AdLibVersion,
 }
 
 pub fn spawn_export(state: Arc<Mutex<MonitorState>>, req: ExportRequest) {
@@ -331,6 +334,7 @@ fn build_batch_options(
         models: Arc::clone(models),
         progress,
         custom: req.custom_sch_params.clone(),
+        ad_version: req.ad_version,
     }
 }
 
@@ -856,6 +860,7 @@ mod saved_config_export {
             cadence_new_library: config.cadence_new_library,
             remove_model_logo: config.remove_model_logo,
             custom_sch_params: config.custom_sch_params.clone(),
+            ad_version: AdLibVersion::Modern,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
