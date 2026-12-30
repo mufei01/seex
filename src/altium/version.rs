@@ -402,10 +402,7 @@ pub(crate) fn reencode_component_data(
                     // never contain them without OWNERINDEX.
                     continue;
                 }
-                if to == AdLibVersion::Legacy {
-                    segments
-                        .retain(|segment| !segment_key(segment).is_some_and(is_utf8_companion_key));
-                }
+                convert_text_encoding(&mut segments, from, to);
                 match record {
                     Some(1) => {
                         remove_segment(&mut segments, b"ALLPINCOUNT");
@@ -481,6 +478,224 @@ fn serialize_text_segments(segments: &[Vec<u8>]) -> Vec<u8> {
     }
     out.push(0);
     out
+}
+
+/// Convert the text encoding of a record between the two library generations.
+///
+/// * MinorVersion 1 libraries (AD 8 - 15 on Chinese Windows) store text in the
+///   ANSI code page — GBK for Chinese. seex used to escape every non-Latin-1
+///   character as `&#NNNN;`, which old AD displays literally, so modern values
+///   are transcoded to GBK when writing a legacy library.
+/// * MinorVersion 2 libraries (AD 16+) store the real text in `%UTF8%KEY=…`
+///   companions. When a legacy library is converted to the newer generation,
+///   the GBK / entity-escaped values are decoded and the UTF-8 companion is
+///   created, so converting also fixes the mojibake seen after the conversion.
+fn convert_text_encoding(segments: &mut Vec<Vec<u8>>, from: AdLibVersion, to: AdLibVersion) {
+    match (from, to) {
+        (AdLibVersion::Modern, AdLibVersion::Modern) => {
+            // Older converters produced MinorVersion 2 files that kept the
+            // entity-escaped ANSI text but no `%UTF8%` companion, so AD16+ had
+            // nothing readable to show. Repair those records here so running
+            // the converter again also fixes such a file.
+            let companion_keys: Vec<Vec<u8>> = segments
+                .iter()
+                .filter_map(|segment| segment_key(segment.as_slice()))
+                .filter(|key| is_utf8_companion_key(key))
+                .map(ascii_upper)
+                .filter_map(|key| key.strip_prefix(b"%UTF8%").map(<[u8]>::to_vec))
+                .collect();
+            let mut out = Vec::with_capacity(segments.len());
+            for segment in segments.drain(..) {
+                if segment_key(&segment).is_some_and(is_utf8_companion_key) {
+                    out.push(segment);
+                    continue;
+                }
+                let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                    out.push(segment);
+                    continue;
+                };
+                let key = &segment[..equals];
+                let value = &segment[equals + 1..];
+                let has_companion = companion_keys
+                    .iter()
+                    .any(|companion_key| *companion_key == ascii_upper(key));
+                if has_companion || !value.windows(2).any(|pair| pair == b"&#") {
+                    out.push(segment);
+                    continue;
+                }
+                let text = decode_ansi_value(value);
+                let (ansi, needs_companion) = encode_windows1252_entities(&text);
+                if needs_companion {
+                    let mut companion = b"%UTF8%".to_vec();
+                    companion.extend_from_slice(key);
+                    companion.push(b'=');
+                    companion.extend_from_slice(text.as_bytes());
+                    out.push(companion);
+                }
+                let mut replacement = key.to_vec();
+                replacement.push(b'=');
+                replacement.extend_from_slice(&ansi);
+                out.push(replacement);
+            }
+            *segments = out;
+        }
+        (AdLibVersion::Legacy, AdLibVersion::Legacy) => {
+            // A legacy file already holds its text in the target encoding.
+            // Only values left entity-escaped by older seex builds are
+            // rewritten as GBK; GBK / Windows-1252 bytes travel untouched.
+            segments.retain(|segment| !segment_key(segment).is_some_and(is_utf8_companion_key));
+            for segment in segments.iter_mut() {
+                let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                    continue;
+                };
+                let value = &segment[equals + 1..];
+                if !value.windows(2).any(|pair| pair == b"&#") {
+                    continue;
+                }
+                let decoded = decode_ansi_value(value);
+                let encoded = encode_gbk_entities(&decoded);
+                let mut replacement = segment[..equals + 1].to_vec();
+                replacement.extend_from_slice(&encoded);
+                *segment = replacement;
+            }
+        }
+        (AdLibVersion::Modern, AdLibVersion::Legacy) => {
+            let mut companions: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut primaries: Vec<Vec<u8>> = Vec::new();
+            for segment in segments.drain(..) {
+                if segment_key(&segment).is_some_and(is_utf8_companion_key) {
+                    let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                        continue;
+                    };
+                    let key = ascii_upper(&segment[b"%UTF8%".len()..equals]);
+                    companions.push((key, segment[equals + 1..].to_vec()));
+                } else {
+                    primaries.push(segment);
+                }
+            }
+            for segment in primaries {
+                let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                    segments.push(segment);
+                    continue;
+                };
+                let key = &segment[..equals];
+                let value = &segment[equals + 1..];
+                let text = match take_companion(&mut companions, key) {
+                    Some(utf8) => String::from_utf8_lossy(&utf8).into_owned(),
+                    None => decode_ansi_value(value),
+                };
+                let mut replacement = key.to_vec();
+                replacement.push(b'=');
+                replacement.extend_from_slice(&encode_gbk_entities(&text));
+                segments.push(replacement);
+            }
+        }
+        (AdLibVersion::Legacy, AdLibVersion::Modern) => {
+            let mut primaries: Vec<Vec<u8>> = Vec::new();
+            for segment in segments.drain(..) {
+                if segment_key(&segment).is_some_and(is_utf8_companion_key) {
+                    continue;
+                }
+                primaries.push(segment);
+            }
+            for segment in primaries {
+                let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                    segments.push(segment);
+                    continue;
+                };
+                let key = &segment[..equals];
+                let text = decode_ansi_value(&segment[equals + 1..]);
+                let (ansi, needs_companion) = encode_windows1252_entities(&text);
+                if needs_companion {
+                    let mut companion = b"%UTF8%".to_vec();
+                    companion.extend_from_slice(key);
+                    companion.push(b'=');
+                    companion.extend_from_slice(text.as_bytes());
+                    segments.push(companion);
+                }
+                let mut replacement = key.to_vec();
+                replacement.push(b'=');
+                replacement.extend_from_slice(&ansi);
+                segments.push(replacement);
+            }
+        }
+    }
+}
+
+fn ascii_upper(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(u8::to_ascii_uppercase).collect()
+}
+
+fn take_companion(companions: &mut Vec<(Vec<u8>, Vec<u8>)>, key: &[u8]) -> Option<Vec<u8>> {
+    let upper = ascii_upper(key);
+    let index = companions
+        .iter()
+        .position(|(companion_key, _)| *companion_key == upper)?;
+    Some(companions.remove(index).1)
+}
+
+/// Decode an ANSI text value from a library: Windows-1252, GBK bytes from
+/// Chinese Windows (repaired from their Windows-1252 mis-decoding), and the
+/// decimal `&#NNNN;` entities older tools use for unmappable characters.
+pub(crate) fn decode_ansi_value(bytes: &[u8]) -> String {
+    let (text, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+    let repaired = crate::util::repair_misdecoded_gbk_text(&text);
+    decode_numeric_entities(&repaired)
+}
+
+/// Decode decimal (`&#12345;`) and hexadecimal (`&#x1F600;`) character
+/// references. Anything that is not a valid reference is kept as it was.
+pub(crate) fn decode_numeric_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find("&#") {
+        out.push_str(&rest[..position]);
+        let after = &rest[position + 2..];
+        let (radix, digits) =
+            if let Some(hex) = after.strip_prefix('x').or_else(|| after.strip_prefix('X')) {
+                (16, hex)
+            } else {
+                (10, after)
+            };
+        let end = digits
+            .find(|character: char| !character.is_digit(radix))
+            .unwrap_or(digits.len());
+        let parsed = if end > 0 {
+            u32::from_str_radix(&digits[..end], radix)
+                .ok()
+                .and_then(char::from_u32)
+                .filter(|_| digits[end..].starts_with(';'))
+        } else {
+            None
+        };
+        if let Some(character) = parsed {
+            out.push(character);
+            rest = &digits[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[position + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Encode a value for a MinorVersion 1 library: GBK (the ANSI code page of
+/// Chinese Windows), with numeric entities only for characters GBK cannot
+/// represent.
+pub(crate) fn encode_gbk_entities(text: &str) -> Vec<u8> {
+    let sanitized = text.replace('\0', "?");
+    let (bytes, _, _) = encoding_rs::GBK.encode(&sanitized);
+    bytes.into_owned()
+}
+
+/// Encode a value as Windows-1252 with numeric entities for anything outside
+/// it, which is how Altium writes the ANSI fallback of newer records. Returns
+/// whether a `%UTF8%` companion is needed.
+fn encode_windows1252_entities(text: &str) -> (Vec<u8>, bool) {
+    let sanitized = text.replace('\0', "?");
+    let (bytes, _, had_errors) = encoding_rs::WINDOWS_1252.encode(&sanitized);
+    (bytes.into_owned(), had_errors)
 }
 
 fn has_segment(segments: &[Vec<u8>], key: &[u8]) -> bool {
@@ -679,18 +894,6 @@ fn push_pascal_string(out: &mut Vec<u8>, value: &[u8]) {
     let len = value.len().min(255);
     out.push(len as u8);
     out.extend_from_slice(&value[..len]);
-}
-
-/// 旧版（无 `%UTF8%` 参数）文件里，一个现代字符串最终会被读成什么：
-/// Windows-1252 能编码的字符原样保留，其余字符变成十进制数字实体。
-///
-/// 文件头的 `LIBREFn` 就是这样写的，所以旧版输出的分区键也必须按这个
-/// 可见名生成，否则写出的库连自己都读不回来。
-pub(crate) fn legacy_visible_text(text: &str) -> String {
-    let sanitized = text.replace('\0', "?");
-    let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(&sanitized);
-    let (visible, _, _) = encoding_rs::WINDOWS_1252.decode(&bytes);
-    visible.into_owned()
 }
 
 /// 生成文件头顶层的 `UNIQUEID`（8 个大写字母，与 Altium 的写法一致）。
@@ -926,6 +1129,54 @@ mod tests {
         serialize_blocks(&out)
     }
 
+    /// 去掉所有 `%UTF8%` 伴随参数，模拟旧转换器写出的“只有实体文本”的现代库。
+    fn strip_utf8_companions(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (flags, payload) in blocks(data) {
+            let payload = if flags == 0 {
+                let mut segments = parse_text_segments(&payload);
+                segments.retain(|segment| !segment_key(segment).is_some_and(is_utf8_companion_key));
+                serialize_text_segments(&segments)
+            } else {
+                payload
+            };
+            let word = ((flags as u32) << 24) | payload.len() as u32;
+            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(&payload);
+        }
+        out
+    }
+
+    #[test]
+    fn modern_conversion_repairs_entity_only_records() {
+        let component = fixture_component();
+        let canonical = component.schlib_data_bytes();
+        assert!(contains_utf8_companion(&canonical));
+        let stripped = strip_utf8_companions(&canonical);
+        assert!(!contains_utf8_companion(&stripped));
+        assert!(
+            stripped
+                .windows(b"&#22320;".len())
+                .any(|window| window == "&#22320;".as_bytes())
+        );
+
+        let (fixed, changed) =
+            reencode_component_data(&stripped, AdLibVersion::Modern, AdLibVersion::Modern).unwrap();
+        assert!(changed);
+        assert!(contains_utf8_companion(&fixed));
+        assert!(
+            fixed
+                .windows("地博电气".len())
+                .any(|window| window == "地博电气".as_bytes()),
+            "the repaired companion should carry readable UTF-8"
+        );
+        // The repaired output is stable under another conversion.
+        let (again, changed_again) =
+            reencode_component_data(&fixed, AdLibVersion::Modern, AdLibVersion::Modern).unwrap();
+        assert!(!changed_again);
+        assert_eq!(again, fixed);
+    }
+
     #[test]
     fn conversion_repairs_old_seex_implementation_records() {
         let metadata = SchlibMetadata {
@@ -1058,11 +1309,20 @@ mod tests {
         assert!(text.contains("INDEXINSHEET=-1"));
         assert!(!text.contains("ALLPINCOUNT"));
 
-        // 旧版不写 %UTF8% 伴随参数（中文仍然以数字实体留在 ANSI 文本里）。
+        // 旧版不写 %UTF8% 伴随参数，中文直接以 GBK 字节写入正文，旧版 AD
+        // 才能正常显示，不再出现字面的 &#NNNN; 实体。
         assert!(!contains_utf8_companion(&data));
+        let (expected, _, _) = encoding_rs::GBK.encode("DORABO(地博电气)");
         assert!(
-            data.windows(b"&#22320;".len())
-                .any(|window| window == "&#22320;".as_bytes())
+            data.windows(expected.len())
+                .any(|window| window == expected.as_ref()),
+            "legacy data should carry GBK bytes for Chinese"
+        );
+        assert!(
+            !data
+                .windows(b"&#22320;".len())
+                .any(|window| window == "&#22320;".as_bytes()),
+            "legacy data should not carry numeric entity text"
         );
 
         fs::remove_file(path).ok();
@@ -1164,13 +1424,25 @@ mod tests {
         let new_strings = pin_strings(&back_pin).unwrap();
         assert_eq!(new_strings[0], b"A");
         assert_eq!(new_strings[1], b"1");
-        // The legacy conversion strips the %UTF8% companions; converting back
-        // cannot recreate them, so the ANSI/entity text is what remains.
-        assert!(!contains_utf8_companion(&back_data));
+        // Legacy data carries GBK bytes and no companion; converting it back to
+        // modern recreates the UTF-8 companion with the readable Chinese text.
+        let (gbk, _, _) = encoding_rs::GBK.encode("DORABO(地博电气)");
+        assert!(
+            legacy_data
+                .windows(gbk.len())
+                .any(|window| window == gbk.as_ref()),
+            "legacy data should carry GBK bytes for Chinese"
+        );
+        assert!(!contains_utf8_companion(&legacy_data));
+        assert!(
+            contains_utf8_companion(&back_data),
+            "modern data should regain the %UTF8% companion"
+        );
         assert!(
             back_data
-                .windows(b"&#22320;".len())
-                .any(|window| window == "&#22320;".as_bytes())
+                .windows("地博电气".len())
+                .any(|window| window == "地博电气".as_bytes()),
+            "the converted companion should hold the readable UTF-8 text"
         );
         // 图形、参数和设计器记录的数量不因版本转换而改变。
         let modern_blocks = count_blocks(&component_data(&modern));
@@ -1275,7 +1547,7 @@ mod tests {
                     // Every pin the converter rewrites must parse in the
                     // target layout; pre-MinorVersion pins may stay as they are.
                     assert!(
-                        pins_are_target_or_ancient(&record.data, target),
+                        pins_are_target_or_ancient(&record.data),
                         "unconverted pin in {} ({target:?})",
                         record.name
                     );
@@ -1293,7 +1565,7 @@ mod tests {
         }
     }
 
-    fn pins_are_target_or_ancient(data: &[u8], target: AdLibVersion) -> bool {
+    fn pins_are_target_or_ancient(data: &[u8]) -> bool {
         let mut offset = 0usize;
         while offset < data.len() {
             let Ok((flags, payload)) = read_block(data, offset, "test") else {

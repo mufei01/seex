@@ -169,8 +169,18 @@ impl SeexUi {
                         )
                         .child(
                             div()
+                                .id("model-path-drop")
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .on_drop(cx.listener(
+                                    |this, paths: &ExternalPaths, _window, cx| {
+                                        this.drop_chosen_path(
+                                            FileDialogKind::PickModelFolder,
+                                            paths,
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .child(components::form_input(&path_input)),
                         )
                         .child(components::hint(

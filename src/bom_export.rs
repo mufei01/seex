@@ -102,14 +102,24 @@ impl BomImportRow {
     /// The description written to the symbol: the second comma-separated field
     /// of the fourth column. An empty field gets the same local placeholder the
     /// other fixed BOM parameters use rather than a catalogue description.
-    pub fn schematic_description(&self) -> &str {
-        let description = self.description.trim();
-        if description.is_empty() {
-            "未知"
+    ///
+    /// The fourth column is copied from PLM and often contains full-width
+    /// commas; the generated library fields use ASCII commas so the text is
+    /// consistent in Altium and KiCad.
+    pub fn schematic_description(&self) -> String {
+        let description = english_commas(self.description.trim());
+        if description.trim().is_empty() {
+            "未知".to_string()
         } else {
             description
         }
     }
+}
+
+/// The fourth workbook column (`料号,物料描述`) may carry Chinese commas
+/// (`，`). Generated library fields use ASCII commas instead.
+pub fn english_commas(text: &str) -> String {
+    text.replace('，', ",")
 }
 
 /// Identity of one preview row's export result. Refreshing the preview keeps
@@ -474,7 +484,7 @@ pub fn custom_params_for_row(row: &BomImportRow, product: &LcscBomProduct) -> Cu
     let detail = if row.detail.trim().is_empty() {
         fallback.to_string()
     } else {
-        row.detail.trim().to_string()
+        english_commas(row.detail.trim())
     };
     let values = [
         row.hierarchy.trim().to_string(),
@@ -1518,22 +1528,22 @@ async fn export_altium_bom_libraries(
             // product model is no longer used. The output file stays named
             // after the user's PLM `<料号>_A` stem.
             let symbol_name = if row.design_item_id.trim().is_empty() {
-                library
+                library.to_string()
             } else {
-                row.design_item_id.trim()
+                english_commas(row.design_item_id.trim())
             };
             let description = row.schematic_description();
             let built = build_schlib_component_from_detail_with_color(
                 item,
                 &symbol_data,
-                symbol_name,
+                symbol_name.as_str(),
                 Some(library),
                 Some(&format!("{library}.PcbLib")),
                 None,
                 color_bgr(request.schematic_stroke_color),
                 fill_bgr(request.schematic_fill_color),
                 custom,
-                Some(description),
+                Some(description.as_str()),
             );
             let outcome = match built {
                 Err(error) => ArtifactOutcome::failed(format!("生成原理图库失败：{error}")),
@@ -1681,7 +1691,7 @@ async fn export_kicad_bom_libraries(
 /// Drop the catalogue-only fields (notably the LCSC datasheet link) and set
 /// Description from the second comma-separated field of the fourth column.
 fn apply_bom_symbol_fields(symbol: &mut crate::kicad::KiSymbol, row: &BomImportRow) {
-    symbol.description = row.schematic_description().to_string();
+    symbol.description = row.schematic_description();
     symbol.datasheet.clear();
     symbol.manufacturer.clear();
     symbol.lcsc_id.clear();
@@ -1959,6 +1969,35 @@ mod tests {
     }
 
     #[test]
+    fn bom_symbol_fields_turn_chinese_commas_into_english_ones() {
+        let row = BomImportRow {
+            excel_row: 3,
+            hierarchy: "主板".into(),
+            lcsc_id: "C12345".into(),
+            pin_prefix: "U?".into(),
+            part_number: "20123923".into(),
+            detail: "贴片IC，电压检测芯片，ME2808A22M3G".into(),
+            design_item_id: "20123923，贴片IC，电压检测芯片，ME2808A22M3G".into(),
+            description: "贴片IC，电压检测芯片".into(),
+        };
+        assert_eq!(
+            row.schematic_description(),
+            "贴片IC,电压检测芯片".to_string()
+        );
+        assert_eq!(
+            english_commas(&row.design_item_id),
+            "20123923,贴片IC,电压检测芯片,ME2808A22M3G"
+        );
+        let custom = custom_params_for_row(&row, &example_bom_product());
+        let material = custom
+            .parameters
+            .iter()
+            .find(|parameter| parameter.name == "物料描述")
+            .expect("物料描述 parameter");
+        assert_eq!(material.value, "贴片IC,电压检测芯片,ME2808A22M3G");
+    }
+
+    #[test]
     fn pin_prefix_accepts_letters_and_appends_one_question_mark() {
         assert_eq!(normalize_pin_prefix("J").as_deref(), Some("J?"));
         assert_eq!(normalize_pin_prefix(" led ").as_deref(), Some("LED?"));
@@ -2099,7 +2138,7 @@ mod tests {
             0,
             0,
             &custom,
-            Some(row.schematic_description()),
+            Some(row.schematic_description().as_str()),
         )
         .unwrap();
 

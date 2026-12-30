@@ -1578,129 +1578,162 @@ impl SeexUi {
             self.file_dialog_running = false;
             self.file_dialog_start_time = None;
             if let Some(path) = result.path {
-                let path = crate::monitor::normalize_path_string(&path.to_string_lossy());
-                let mut refreshed = Vec::new();
-                let mut bind_error = None;
-                let mut open_library: Option<(bool, String)> = None;
-                let mut reload_bom = false;
-                let picked_pcb =
-                    matches!(result.kind, FileDialogKind::PickPcbFile).then(|| path.clone());
-                let mut picked_ad_library: Option<String> = None;
-                if let Ok(mut state) = self.state.lock() {
-                    match result.kind {
-                        FileDialogKind::SaveCsv => {
-                            state.set_matched_save_path(path);
-                            refreshed.push(InputSlot::MatchedPath);
-                        }
-                        FileDialogKind::PickFolder => {
-                            state.set_export_output_path(path);
-                            refreshed.push(InputSlot::ExportPath);
-                        }
-                        FileDialogKind::PickCadenceFolder(field) => {
-                            let value = field.value_for_folder(&path);
-                            field.store(&mut state, &value);
-                            refreshed.push(field.input_slot());
-                        }
-                        FileDialogKind::PickOlb => {
-                            PathField::Symbols.store(&mut state, &path);
-                            refreshed.push(InputSlot::CadenceOlb);
-                        }
-                        FileDialogKind::PickCadenceRoot => {
-                            match crate::cadence::tools::bind(std::path::Path::new(&path)) {
-                                Ok(binding) => {
-                                    let root = crate::monitor::normalize_path_string(
-                                        &binding.root.to_string_lossy(),
-                                    );
-                                    let product = binding.product.unwrap_or_default();
-                                    state.export_cadence_root = root;
-                                    state.export_allegro_product = product;
-                                    refreshed.push(InputSlot::CadenceRoot);
-                                    refreshed.push(InputSlot::AllegroProduct);
-                                    bind_error = Some(None);
-                                }
-                                Err(error) => bind_error = Some(Some(error.to_string())),
-                            }
-                        }
-                        FileDialogKind::PickModelFolder => {
-                            state.set_model_download_path(path);
-                            refreshed.push(InputSlot::ModelPath);
-                        }
-                        FileDialogKind::PickSchLibFile => {
-                            // The viewer loads the picked schematic library; the
-                            // read runs after the lock below.
-                            open_library = Some((true, path.clone()));
-                        }
-                        FileDialogKind::PickFootprintLibFile => {
-                            open_library = Some((false, path.clone()));
-                        }
-                        FileDialogKind::PickAdLibraryFile => {
-                            // Detected after the state lock is released.
-                            picked_ad_library = Some(path.clone());
-                        }
-                        FileDialogKind::PickBomExcel => {
-                            state.bom_excel_path = path.clone();
-                            if let Some(parent) = std::path::Path::new(&path).parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                state.bom_output_path = crate::monitor::normalize_path_string(
-                                    &parent.to_string_lossy(),
-                                );
-                                refreshed.push(InputSlot::BomOutputPath);
-                            }
-                            refreshed.push(InputSlot::BomExcelPath);
-                            reload_bom = true;
-                        }
-                        FileDialogKind::PickBomOutputFolder => {
-                            state.bom_output_path = path.clone();
-                            refreshed.push(InputSlot::BomOutputPath);
-                        }
-                        FileDialogKind::PickPcbFile => {
-                            state.wave_pcb_path = path.clone();
-                            if let Some(parent) = std::path::Path::new(&path).parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                state.wave_output_path = crate::monitor::normalize_path_string(
-                                    &parent.to_string_lossy(),
-                                );
-                                refreshed.push(InputSlot::WaveOutputPath);
-                            }
-                            refreshed.push(InputSlot::WavePcbPath);
-                        }
-                        FileDialogKind::PickWaveOutputFolder => {
-                            state.wave_output_path = path.clone();
-                            refreshed.push(InputSlot::WaveOutputPath);
-                        }
-                    }
-                }
-                // Drop the cached box so the next frame seeds it from the value
-                // that was just set, instead of showing the previous folder.
-                for slot in refreshed {
-                    self.inputs.remove(&slot);
-                }
-                if let Some(picked_pcb) = picked_pcb {
-                    self.wave_pcb_loaded_path = picked_pcb;
-                }
-                if let Some(picked_ad_library) = picked_ad_library {
-                    self.pick_ad_convert_file(std::path::Path::new(&picked_ad_library));
-                }
-                if let Some(error) = bind_error {
-                    self.cadence_bind_error = error;
-                }
-                if let Some((is_schematic, library_path)) = open_library {
-                    if is_schematic {
-                        self.pick_schlib_file(std::path::Path::new(&library_path));
-                    } else {
-                        self.pick_footprint_file(std::path::Path::new(&library_path));
-                    }
-                }
-                if reload_bom {
-                    self.reload_bom_rows(cx);
-                }
+                let path = path.to_string_lossy().into_owned();
+                self.apply_chosen_path(result.kind, &path, cx);
                 applied = true;
-                self.mark_config_dirty();
             }
         }
         applied
+    }
+
+    /// Applies one chosen path — from a file dialog or a drag-and-drop — to the
+    /// state field its dialog kind edits.
+    pub(crate) fn apply_chosen_path(
+        &mut self,
+        kind: FileDialogKind,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let path = crate::monitor::normalize_path_string(path);
+        let mut refreshed = Vec::new();
+        let mut bind_error = None;
+        let mut open_library: Option<(bool, String)> = None;
+        let mut reload_bom = false;
+        let picked_pcb = matches!(kind, FileDialogKind::PickPcbFile).then(|| path.clone());
+        let mut picked_ad_library: Option<String> = None;
+        if let Ok(mut state) = self.state.lock() {
+            match kind {
+                FileDialogKind::SaveCsv => {
+                    state.set_matched_save_path(path);
+                    refreshed.push(InputSlot::MatchedPath);
+                }
+                FileDialogKind::PickFolder => {
+                    state.set_export_output_path(path);
+                    refreshed.push(InputSlot::ExportPath);
+                }
+                FileDialogKind::PickCadenceFolder(field) => {
+                    let value = field.value_for_folder(&path);
+                    field.store(&mut state, &value);
+                    refreshed.push(field.input_slot());
+                }
+                FileDialogKind::PickOlb => {
+                    PathField::Symbols.store(&mut state, &path);
+                    refreshed.push(InputSlot::CadenceOlb);
+                }
+                FileDialogKind::PickCadenceRoot => {
+                    match crate::cadence::tools::bind(std::path::Path::new(&path)) {
+                        Ok(binding) => {
+                            let root = crate::monitor::normalize_path_string(
+                                &binding.root.to_string_lossy(),
+                            );
+                            let product = binding.product.unwrap_or_default();
+                            state.export_cadence_root = root;
+                            state.export_allegro_product = product;
+                            refreshed.push(InputSlot::CadenceRoot);
+                            refreshed.push(InputSlot::AllegroProduct);
+                            bind_error = Some(None);
+                        }
+                        Err(error) => bind_error = Some(Some(error.to_string())),
+                    }
+                }
+                FileDialogKind::PickModelFolder => {
+                    state.set_model_download_path(path);
+                    refreshed.push(InputSlot::ModelPath);
+                }
+                FileDialogKind::PickSchLibFile => {
+                    // The viewer loads the picked schematic library; the read
+                    // runs after the lock below.
+                    open_library = Some((true, path.clone()));
+                }
+                FileDialogKind::PickFootprintLibFile => {
+                    open_library = Some((false, path.clone()));
+                }
+                FileDialogKind::PickAdLibraryFile => {
+                    // Detected after the state lock is released.
+                    picked_ad_library = Some(path.clone());
+                }
+                FileDialogKind::PickBomExcel => {
+                    state.bom_excel_path = path.clone();
+                    if let Some(parent) = std::path::Path::new(&path).parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        state.bom_output_path =
+                            crate::monitor::normalize_path_string(&parent.to_string_lossy());
+                        refreshed.push(InputSlot::BomOutputPath);
+                    }
+                    refreshed.push(InputSlot::BomExcelPath);
+                    reload_bom = true;
+                }
+                FileDialogKind::PickBomOutputFolder => {
+                    state.bom_output_path = path.clone();
+                    refreshed.push(InputSlot::BomOutputPath);
+                }
+                FileDialogKind::PickPcbFile => {
+                    state.wave_pcb_path = path.clone();
+                    if let Some(parent) = std::path::Path::new(&path).parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        state.wave_output_path =
+                            crate::monitor::normalize_path_string(&parent.to_string_lossy());
+                        refreshed.push(InputSlot::WaveOutputPath);
+                    }
+                    refreshed.push(InputSlot::WavePcbPath);
+                }
+                FileDialogKind::PickWaveOutputFolder => {
+                    state.wave_output_path = path.clone();
+                    refreshed.push(InputSlot::WaveOutputPath);
+                }
+            }
+        }
+        // Drop the cached box so the next frame seeds it from the value that
+        // was just set, instead of showing the previous folder.
+        for slot in refreshed {
+            self.inputs.remove(&slot);
+        }
+        if let Some(picked_pcb) = picked_pcb {
+            self.wave_pcb_loaded_path = picked_pcb;
+        }
+        if let Some(picked_ad_library) = picked_ad_library {
+            self.pick_ad_convert_file(std::path::Path::new(&picked_ad_library));
+        }
+        if let Some(error) = bind_error {
+            self.cadence_bind_error = error;
+        }
+        if let Some((is_schematic, library_path)) = open_library {
+            if is_schematic {
+                self.pick_schlib_file(std::path::Path::new(&library_path));
+            } else {
+                self.pick_footprint_file(std::path::Path::new(&library_path));
+            }
+        }
+        if reload_bom {
+            self.reload_bom_rows(cx);
+        }
+        self.mark_config_dirty();
+    }
+
+    /// Applies the first path of a drag-and-drop payload the same way a file
+    /// dialog result is applied, so every file/folder box accepts drops.
+    pub(crate) fn drop_chosen_path(
+        &mut self,
+        kind: FileDialogKind,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.paths().first() else {
+            return;
+        };
+        let mut path = path.to_path_buf();
+        // Folder boxes also accept a file: use the folder that contains it.
+        if kind.wants_folder()
+            && path.is_file()
+            && let Some(parent) = path.parent()
+        {
+            path = parent.to_path_buf();
+        }
+        let path = path.to_string_lossy().into_owned();
+        self.apply_chosen_path(kind, &path, cx);
+        cx.notify();
     }
 
     pub fn show_toast_success(&mut self, message: impl Into<String>) {

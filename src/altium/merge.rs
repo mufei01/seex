@@ -406,19 +406,12 @@ pub(crate) fn write_schlib_records_with_version(
         ));
     }
 
-    // A legacy header has no %UTF8% companion, so a non-ANSI component name is
-    // visible there as its entity-escaped form. The storage names and the
-    // SectionKeys table follow that visible name so the file reads back.
-    let visible_names: Vec<String> = records
-        .iter()
-        .map(|record| match version {
-            AdLibVersion::Modern => record.name.clone(),
-            AdLibVersion::Legacy => super::version::legacy_visible_text(&record.name),
-        })
-        .collect();
-    let sections = collect_sections(visible_names.iter().map(String::as_str));
+    // The storage names stay ASCII-safe (`collect_sections` derives them from
+    // the name); the header carries the real name in the generation's own
+    // encoding (UTF-8 companion for modern, GBK for legacy).
+    let sections = collect_sections(records.iter().map(|record| record.name.as_str()));
     let section_pairs =
-        collect_section_key_pairs(visible_names.iter().map(String::as_str), &sections);
+        collect_section_key_pairs(records.iter().map(|record| record.name.as_str()), &sections);
     let file = File::create(output_path)
         .map_err(|e| crate::text_export::io_error("write library", output_path, e))?;
     let mut compound = CompoundFile::create(file)?;
@@ -432,7 +425,7 @@ pub(crate) fn write_schlib_records_with_version(
         write_stream(
             &mut compound,
             "/SectionKeys",
-            &schlib_section_keys_bytes(&section_pairs),
+            &schlib_section_keys_bytes(&section_pairs, version),
         )?;
     }
     for (record, section_key) in records.iter().zip(sections.iter()) {
@@ -1441,7 +1434,15 @@ fn parse_param_pairs(text: &str) -> Vec<(String, String)> {
         if let Some(key) = name.strip_prefix("%UTF8%") {
             unicode.push((key.to_string(), decode_utf8_parameter_value(value)));
         } else {
-            pairs.push((name.to_string(), value.to_string()));
+            // Old Chinese Windows libraries store ANSI fallbacks in GBK;
+            // decode them so the text is Chinese rather than mojibake. Lists
+            // written by older seex builds still carry `&#NNNN;` entities in
+            // their fallback text, so those are decoded as well.
+            let decoded = crate::util::repair_misdecoded_gbk_text(value);
+            pairs.push((
+                name.to_string(),
+                super::version::decode_numeric_entities(&decoded),
+            ));
         }
     }
     // Altium may store the UTF-8 parameter before its lossy ANSI fallback.
@@ -1665,7 +1666,9 @@ fn schlib_file_header_bytes(records: &[SchlibRecord]) -> Vec<u8> {
 }
 
 fn schlib_file_header_bytes_for(records: &[SchlibRecord], version: AdLibVersion) -> Vec<u8> {
-    let mut writer = SchWriter::default();
+    // Legacy headers are written in the ANSI code page of Chinese Windows
+    // (GBK); modern headers keep the Windows-1252 fallback plus %UTF8%.
+    let mut writer = SchWriter::for_version(version);
     let mut params = match version {
         AdLibVersion::Modern => SchParams::default(),
         AdLibVersion::Legacy => SchParams::without_utf8_companions(),
@@ -1726,9 +1729,12 @@ fn schlib_file_header_bytes_for(records: &[SchlibRecord], version: AdLibVersion)
     writer.into_inner()
 }
 
-fn schlib_section_keys_bytes(pairs: &[(String, String)]) -> Vec<u8> {
-    let mut writer = SchWriter::default();
-    let mut params = SchParams::default();
+fn schlib_section_keys_bytes(pairs: &[(String, String)], version: AdLibVersion) -> Vec<u8> {
+    let mut writer = SchWriter::for_version(version);
+    let mut params = match version {
+        AdLibVersion::Modern => SchParams::default(),
+        AdLibVersion::Legacy => SchParams::without_utf8_companions(),
+    };
     params.push("KeyCount", pairs.len().to_string());
     for (index, (name, key)) in pairs.iter().enumerate() {
         params.push(format!("LibRef{index}"), name);
@@ -1897,9 +1903,19 @@ impl SchParams {
 #[derive(Debug, Default)]
 struct SchWriter {
     data: Vec<u8>,
+    /// MinorVersion 1 headers use the GBK code page; modern ones use
+    /// Windows-1252 with `%UTF8%` companion parameters.
+    gbk: bool,
 }
 
 impl SchWriter {
+    fn for_version(version: AdLibVersion) -> Self {
+        Self {
+            data: Vec::new(),
+            gbk: version == AdLibVersion::Legacy,
+        }
+    }
+
     fn into_inner(self) -> Vec<u8> {
         self.data
     }
@@ -1917,19 +1933,31 @@ impl SchWriter {
     }
 
     fn write_pascal_short_string(&mut self, value: &str) {
-        let bytes = sch_encode_ansi_lossy(value);
+        let bytes = self.encode_text(value);
         let len = bytes.len().min(255);
         self.write_u8(len as u8);
         self.data.extend_from_slice(&bytes[..len]);
     }
 
     fn write_cstring(&mut self, value: &str) {
-        self.data.extend_from_slice(&sch_encode_ansi_lossy(value));
+        let bytes = self.encode_text(value);
+        self.data.extend_from_slice(&bytes);
         self.write_u8(0);
     }
 
+    fn encode_text(&self, value: &str) -> Vec<u8> {
+        if self.gbk {
+            super::version::encode_gbk_entities(value)
+        } else {
+            sch_encode_ansi_lossy(value)
+        }
+    }
+
     fn write_block(&mut self, flags: u8, serializer: impl FnOnce(&mut Self)) {
-        let mut child = Self::default();
+        let mut child = Self {
+            data: Vec::new(),
+            gbk: self.gbk,
+        };
         serializer(&mut child);
         let child_data = child.into_inner();
         self.write_u32(((flags as u32) << 24) | child_data.len() as u32);

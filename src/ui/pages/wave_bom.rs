@@ -354,8 +354,18 @@ impl SeexUi {
                         )
                         .child(
                             div()
+                                .id("wave-pcb-drop")
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .on_drop(cx.listener(
+                                    |this, paths: &ExternalPaths, _window, cx| {
+                                        this.drop_chosen_path(
+                                            FileDialogKind::PickPcbFile,
+                                            paths,
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .child(components::form_input(&pcb_input)),
                         )
                         .child(components::button(
@@ -385,8 +395,18 @@ impl SeexUi {
                         )
                         .child(
                             div()
+                                .id("wave-output-drop")
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .on_drop(cx.listener(
+                                    |this, paths: &ExternalPaths, _window, cx| {
+                                        this.drop_chosen_path(
+                                            FileDialogKind::PickWaveOutputFolder,
+                                            paths,
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .child(components::form_input(&output_input)),
                         )
                         .child(components::button(

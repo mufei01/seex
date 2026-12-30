@@ -504,8 +504,19 @@ impl SeexUi {
                     )
                     .child(
                         div()
+                            .id("bom-excel-drop")
                             .flex_1()
                             .min_w(px(0.0))
+                            // Drop the BOM workbook from the file manager.
+                            .on_drop(cx.listener(
+                                |this, paths: &ExternalPaths, _window, cx| {
+                                    this.drop_chosen_path(
+                                        FileDialogKind::PickBomExcel,
+                                        paths,
+                                        cx,
+                                    );
+                                },
+                            ))
                             .child(components::form_input(&excel_input)),
                     )
                     .child(components::button(
@@ -551,8 +562,18 @@ impl SeexUi {
                     )
                     .child(
                         div()
+                            .id("bom-output-drop")
                             .flex_1()
                             .min_w(px(0.0))
+                            .on_drop(cx.listener(
+                                |this, paths: &ExternalPaths, _window, cx| {
+                                    this.drop_chosen_path(
+                                        FileDialogKind::PickBomOutputFolder,
+                                        paths,
+                                        cx,
+                                    );
+                                },
+                            ))
                             .child(components::form_input(&output_input)),
                     )
                     .child(components::button(

@@ -612,8 +612,12 @@ impl SeexUi {
                 .child(compact_label(locale::t("BOM path:", "BOM 路径:")))
                 .child(
                     div()
+                        .id("bom-path-drop")
                         .flex_1()
                         .min_w(px(0.0))
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                            this.drop_chosen_path(FileDialogKind::SaveCsv, paths, cx);
+                        }))
                         .child(components::form_input(&path_input)),
                 )
                 .child(components::hint(

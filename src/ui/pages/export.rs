@@ -505,10 +505,16 @@ impl SeexUi {
             body = body
                 .child(
                     div()
+                        .id("cadence-bind-drop")
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(12.0))
+                        // Dropping the Cadence folder here binds it, just like
+                        // the button's folder picker.
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                            this.drop_chosen_path(FileDialogKind::PickCadenceRoot, paths, cx);
+                        }))
                         .child(components::fixed_label(locale::t(
                             "Cadence folder:",
                             "Cadence 目录:",
@@ -567,19 +573,30 @@ impl SeexUi {
             ),
         ] {
             let input = self.input(field.input_slot(), window, cx);
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(components::fixed_label(label))
-                .child(div().flex_1().child(components::form_input(&input)));
             // One Browse for the symbols: an existing library to merge into, or
             // the folder a new library is created in.
             let dialog = match field {
                 PathField::Symbols if !new_library => FileDialogKind::PickOlb,
                 _ => FileDialogKind::PickCadenceFolder(field),
             };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(components::fixed_label(label))
+                .child(
+                    div()
+                        .id(format!("{id}-drop"))
+                        .flex_1()
+                        // Drop a file/folder from the file manager onto the box.
+                        .on_drop(
+                            cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+                                this.drop_chosen_path(dialog, paths, cx);
+                            }),
+                        )
+                        .child(components::form_input(&input)),
+                );
             row = row.child(components::button(
                 id,
                 locale::t("Browse", "浏览"),
@@ -720,7 +737,15 @@ impl SeexUi {
                         "Cadence folder:",
                         "Cadence 目录:",
                     )))
-                    .child(div().flex_1().child(components::form_input(&root_input)))
+                    .child(
+                        div()
+                            .id("cadence-root-drop")
+                            .flex_1()
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                                this.drop_chosen_path(FileDialogKind::PickCadenceRoot, paths, cx);
+                            }))
+                            .child(components::form_input(&root_input)),
+                    )
                     .child(components::button(
                         "cadence-rebind",
                         locale::t("Browse", "浏览"),
@@ -1226,18 +1251,7 @@ impl SeexUi {
                                 // Drop a folder (or path) from the file manager to set
                                 // the export directory.
                                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                                    let Some(path) = paths.paths().first() else {
-                                        return;
-                                    };
-                                    let text = crate::monitor::normalize_path_string(
-                                        &path.to_string_lossy(),
-                                    );
-                                    if let Ok(mut state) = this.state.lock() {
-                                        state.set_export_output_path(text);
-                                    }
-                                    this.refresh_input(InputSlot::ExportPath);
-                                    this.mark_config_dirty();
-                                    cx.notify();
+                                    this.drop_chosen_path(FileDialogKind::PickFolder, paths, cx);
                                 }))
                                 .child(components::form_input(&path_input)),
                         )
