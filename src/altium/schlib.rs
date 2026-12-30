@@ -653,20 +653,6 @@ fn add_metadata_implementation(component: &mut Component, metadata: &SchlibMetad
         .map(|value| vec![value.to_string()])
         .unwrap_or_default();
 
-    let mut seen_designators = HashSet::new();
-    let mut map_definers = Vec::new();
-    for pin in &component.pins {
-        let designator = pin.designator.trim();
-        if designator.is_empty() || !seen_designators.insert(designator.to_ascii_lowercase()) {
-            continue;
-        }
-        map_definers.push(MapDefiner {
-            designator_interface: designator.to_string(),
-            designator_implementations: vec![designator.to_string()],
-            is_trivial: true,
-        });
-    }
-
     component.implementations.push(Implementation {
         description: Some("PCB footprint".to_string()),
         model_name: model_name.to_string(),
@@ -674,7 +660,6 @@ fn add_metadata_implementation(component: &mut Component, metadata: &SchlibMetad
         is_current: true,
         data_file_kinds: vec!["PCBLib".to_string()],
         data_file_entities,
-        map_definers,
     });
 }
 
@@ -1445,8 +1430,8 @@ fn component_data_bytes(component: &Component) -> Vec<u8> {
         let mut p = common::Params::default();
         p.push("RECORD", "41");
         p.push("OWNERPARTID", "-1");
-        p.push("LOCATION.X_FRAC", "-5");
-        p.push("LOCATION.Y_FRAC", "-15");
+        p.push("LOCATION.X", "-5");
+        p.push("LOCATION.Y", "-15");
         p.push("COLOR", "8388608");
         p.push("FONTID", "1");
         p.push("ISHIDDEN", "T");
@@ -1461,9 +1446,10 @@ fn component_data_bytes(component: &Component) -> Vec<u8> {
 
     let mut d = common::Params::default();
     d.push("RECORD", "34");
+    d.push("INDEXINSHEET", "-1");
     d.push("OWNERPARTID", "-1");
-    d.push("LOCATION.X_FRAC", "-5");
-    d.push("LOCATION.Y_FRAC", "5");
+    d.push("LOCATION.X", "-5");
+    d.push("LOCATION.Y", "5");
     d.push("COLOR", "8388608");
     d.push("FONTID", "1");
     d.push("TEXT", &component.designator_text);
@@ -1473,16 +1459,26 @@ fn component_data_bytes(component: &Component) -> Vec<u8> {
     writer.write_cstring_param_block(&d);
     let mut c = common::Params::default();
     c.push("RECORD", "41");
+    c.push("INDEXINSHEET", "-1");
     c.push("OWNERPARTID", "-1");
-    c.push("LOCATION.X_FRAC", "-5");
-    c.push("LOCATION.Y_FRAC", "-15");
+    c.push("LOCATION.X", "-5");
+    c.push("LOCATION.Y", "-15");
     c.push("COLOR", "8388608");
     c.push("FONTID", "1");
     c.push("TEXT", &component.comment_text);
     c.push("NAME", "Comment");
     c.push("UNIQUEID", stable_unique_id(&component.name, "COMMENT"));
     writer.write_cstring_param_block(&c);
-    write_implementation_records(&mut writer, component);
+    let preceding_records = 1
+        + component.rectangles.len()
+        + component.labels.len()
+        + component.polylines.len()
+        + component.arcs.len()
+        + component.ellipses.len()
+        + component.pins.len()
+        + component.parameters.len()
+        + 2;
+    write_implementation_records(&mut writer, component, preceding_records);
     writer.into_inner()
 }
 
@@ -1490,22 +1486,32 @@ fn implementation_record_count(component: &Component) -> usize {
     if component.implementations.is_empty() {
         1
     } else {
-        1 + component
-            .implementations
-            .iter()
-            .map(|implementation| 3 + implementation.map_definers.len())
-            .sum::<usize>()
+        // One RECORD=44 list plus RECORD=45, 46 and 48 for each implementation.
+        1 + component.implementations.len() * 3
     }
 }
 
-fn write_implementation_records(writer: &mut common::BinaryWriter, component: &Component) {
+fn write_implementation_records(
+    writer: &mut common::BinaryWriter,
+    component: &Component,
+    base_index: usize,
+) {
     let mut list = common::Params::default();
     list.push("RECORD", "44");
     writer.write_cstring_param_block(&list);
 
+    // OWNERINDEX is the 0-based position of the owning record in this
+    // component's Data stream. AD 16 resolves these links while opening the
+    // symbol and crashes if they are missing. RECORD=44 owns the 45s, each 45
+    // owns its 46 and 48, and the 48 owns any model parameters (none here).
+    let implementation_list_index = base_index;
+    let mut next_index = base_index + 1;
     for (implementation_index, implementation) in component.implementations.iter().enumerate() {
+        let implementation_record_index = next_index;
         let mut implementation_params = common::Params::default();
         implementation_params.push("RECORD", "45");
+        implementation_params.push("OWNERINDEX", implementation_list_index.to_string());
+        implementation_params.push("INDEXINSHEET", "-1");
         if let Some(description) = implementation.description.as_deref() {
             implementation_params.push("DESCRIPTION", description);
         }
@@ -1516,12 +1522,9 @@ fn write_implementation_records(writer: &mut common::BinaryWriter, component: &C
             implementation.data_file_kinds.len().to_string(),
         );
         for (data_file_index, kind) in implementation.data_file_kinds.iter().enumerate() {
-            implementation_params.push(format!("MODELDATAFILEKIND{}", data_file_index + 1), kind);
+            implementation_params.push(format!("MODELDATAFILEKIND{data_file_index}"), kind);
             if let Some(entity) = implementation.data_file_entities.get(data_file_index) {
-                implementation_params.push(
-                    format!("MODELDATAFILEENTITY{}", data_file_index + 1),
-                    entity,
-                );
+                implementation_params.push(format!("MODELDATAFILEENTITY{data_file_index}"), entity);
             }
         }
         implementation_params.push_bool("ISCURRENT", implementation.is_current);
@@ -1533,41 +1536,19 @@ fn write_implementation_records(writer: &mut common::BinaryWriter, component: &C
             ),
         );
         writer.write_cstring_param_block(&implementation_params);
+        next_index += 1;
 
         let mut map_definer_list = common::Params::default();
         map_definer_list.push("RECORD", "46");
+        map_definer_list.push("OWNERINDEX", implementation_record_index.to_string());
         writer.write_cstring_param_block(&map_definer_list);
-
-        for (map_index, map_definer) in implementation.map_definers.iter().enumerate() {
-            let mut map_params = common::Params::default();
-            map_params.push("RECORD", "47");
-            map_params.push("DESINTF", &map_definer.designator_interface);
-            map_params.push(
-                "DESIMPCOUNT",
-                map_definer.designator_implementations.len().to_string(),
-            );
-            for (designator_index, designator) in
-                map_definer.designator_implementations.iter().enumerate()
-            {
-                map_params.push(format!("DESIMP{designator_index}"), designator);
-            }
-            map_params.push_bool("ISTRIVIAL", map_definer.is_trivial);
-            map_params.push(
-                "UNIQUEID",
-                stable_unique_id(
-                    &component.name,
-                    &format!(
-                        "MAP{implementation_index}_{map_index}_{}",
-                        map_definer.designator_interface
-                    ),
-                ),
-            );
-            writer.write_cstring_param_block(&map_params);
-        }
+        next_index += 1;
 
         let mut implementation_parameters = common::Params::default();
         implementation_parameters.push("RECORD", "48");
+        implementation_parameters.push("OWNERINDEX", implementation_record_index.to_string());
         writer.write_cstring_param_block(&implementation_parameters);
+        next_index += 1;
     }
 }
 
@@ -2138,14 +2119,6 @@ struct Implementation {
     is_current: bool,
     data_file_kinds: Vec<String>,
     data_file_entities: Vec<String>,
-    map_definers: Vec<MapDefiner>,
-}
-
-#[derive(Debug)]
-struct MapDefiner {
-    designator_interface: String,
-    designator_implementations: Vec<String>,
-    is_trivial: bool,
 }
 
 #[cfg(test)]
@@ -2236,13 +2209,66 @@ mod tests {
         assert!(data_text.contains("|RECORD=45|"));
         assert!(data_text.contains("|MODELNAME=LQFN-56_L7.0-W7.0-P0.4-EP|"));
         assert!(data_text.contains("|MODELTYPE=PCBLIB|"));
-        assert!(data_text.contains("|MODELDATAFILEKIND1=PCBLib|"));
-        assert!(data_text.contains("|MODELDATAFILEENTITY1=MyLib.PcbLib|"));
+        assert!(data_text.contains("|MODELDATAFILEKIND0=PCBLib|"));
+        assert!(data_text.contains("|MODELDATAFILEENTITY0=MyLib.PcbLib|"));
         assert!(data_text.contains("|RECORD=46"));
-        assert!(data_text.contains("|RECORD=47|"));
-        assert!(data_text.contains("|DESINTF=1|"));
-        assert!(data_text.contains("|DESIMP0=1|"));
         assert!(data_text.contains("|RECORD=48"));
+
+        // OWNERINDEX must point at the 0-based record position of the owner:
+        // 44 owns the 45, and the 45 owns its 46 and 48. No ownerless
+        // RECORD=47 mapping may be emitted (AD 16 crashes on those).
+        let records = text_records(&data);
+        assert!(
+            !records
+                .iter()
+                .any(|record| record.starts_with("|RECORD=47|"))
+        );
+        let index_of = |prefix: &str| {
+            records
+                .iter()
+                .position(|record| record.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing {prefix}"))
+        };
+        let list_index = index_of("|RECORD=44");
+        let implementation_index = index_of("|RECORD=45|");
+        assert!(
+            records[implementation_index].contains(&format!("|OWNERINDEX={list_index}|")),
+            "45 must be owned by the 44 list"
+        );
+        let map_index = index_of("|RECORD=46|");
+        assert!(
+            records[map_index].ends_with(&format!("|OWNERINDEX={implementation_index}")),
+            "46 must be owned by its 45"
+        );
+        let parameters_index = index_of("|RECORD=48|");
+        assert!(
+            records[parameters_index].ends_with(&format!("|OWNERINDEX={implementation_index}")),
+            "48 must be owned by its 45"
+        );
+    }
+
+    fn text_records(data: &[u8]) -> Vec<String> {
+        let mut records = Vec::new();
+        let mut offset = 0usize;
+        while offset + 4 <= data.len() {
+            let header = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+            let flags = (header >> 24) as u8;
+            let length = (header & 0x00FF_FFFF) as usize;
+            offset += 4;
+            let payload = &data[offset..offset + length];
+            offset += length;
+            if flags == 0 {
+                records.push(
+                    String::from_utf8_lossy(payload)
+                        .trim_end_matches('\0')
+                        .to_string(),
+                );
+            } else {
+                // Binary pin records still occupy a position in the stream.
+                records.push(format!("<BIN {length}>"));
+            }
+        }
+        records
     }
 
     #[test]

@@ -31,7 +31,8 @@ mod native {
     pub type Hwnd = *mut c_void;
     pub type Hrgn = *mut c_void;
 
-    pub type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+    pub type SubclassProc =
+        unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
     #[repr(C)]
     #[derive(Default, Copy, Clone)]

@@ -350,19 +350,25 @@ fn pins_compatible(data: &[u8], version: AdLibVersion) -> bool {
 /// 把元件的 `Data` 流规范化到 `to` 版本。
 ///
 /// 返回 `(新数据, 是否有内容变化)`。无论目标版本是否与来源相同都会处理：
-/// 引脚记录偏移 13 的未知标志统一写 `1`，RECORD=1 补 `INDEXINSHEET=-1`、
-/// 去掉 `AllPinCount`，目标为旧版时再去掉 `%UTF8%` 伴随参数。
+///
+/// - 引脚记录偏移 13 的未知标志统一写 `1`；
+/// - 实现/模型记录（44–48）补全 `OWNERINDEX`（0 起始的 Data 记录下标），
+///   删除旧版 seex 写出的无主 `RECORD=47` 映射，并把
+///   `MODELDATAFILEKINDn` / `MODELDATAFILEENTITYn` 重新编号为从 0 开始；
+/// - `RECORD=1` 补 `INDEXINSHEET=-1`、去掉更新版本才有的 `AllPinCount`；
+/// - 设计器/参数记录把误写在 `_FRAC` 字段里的坐标迁回整数坐标并补
+///   `INDEXINSHEET`；
+/// - 目标为旧版时去掉 `%UTF8%` 伴随参数。
+///
 /// 更早期的引脚记录不匹配任何一种已知布局，原样保留。
 pub(crate) fn reencode_component_data(
     data: &[u8],
     from: AdLibVersion,
     to: AdLibVersion,
 ) -> Result<(Vec<u8>, bool)> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut changed = false;
+    let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut offset = 0usize;
     while offset < data.len() {
-        let block_start = offset;
         let header = read_u32(data, offset)
             .ok_or_else(|| AppError::Other("SchLib 元件数据被截断（块头不完整）".to_string()))?;
         let flags = (header >> 24) as u8;
@@ -373,75 +379,197 @@ pub(crate) fn reencode_component_data(
                 "SchLib 元件数据被截断（块内容不完整）".to_string(),
             ));
         }
-        let payload = &data[offset..offset + len];
+        blocks.push((flags, data[offset..offset + len].to_vec()));
         offset += len;
-        let replacement: Option<Vec<u8>> = match flags {
-            0 => normalize_text_block(payload, to),
-            1 => convert_pin_block(payload, from, to),
-            _ => None,
-        };
-        match replacement {
-            Some(new_payload) => {
-                if new_payload.as_slice() != payload {
-                    changed = true;
-                }
-                let word = ((flags as u32) << 24) | new_payload.len() as u32;
-                out.extend_from_slice(&word.to_le_bytes());
-                out.extend_from_slice(&new_payload);
-            }
-            None => out.extend_from_slice(&data[block_start..offset]),
-        }
     }
+
+    let mut out = Vec::with_capacity(data.len());
+    // OWNERINDEX values are 0-based record positions inside the component
+    // Data stream, counted after the bogus records have been dropped.
+    let mut output_index = 0usize;
+    let mut implementation_list_index: Option<usize> = None;
+    let mut implementation_index: Option<usize> = None;
+
+    for (flags, payload) in blocks {
+        let new_payload = match flags {
+            0 => {
+                let mut segments = parse_text_segments(&payload);
+                let record = record_number(&segments);
+                if record == Some(47) && !has_segment(&segments, b"OWNERINDEX") {
+                    // The old seex writer emitted ownerless RECORD=47 pin
+                    // mappings for every footprint model. AD 16 dereferences
+                    // their owner while opening the symbol; authentic files
+                    // never contain them without OWNERINDEX.
+                    continue;
+                }
+                if to == AdLibVersion::Legacy {
+                    segments
+                        .retain(|segment| !segment_key(segment).is_some_and(is_utf8_companion_key));
+                }
+                match record {
+                    Some(1) => {
+                        remove_segment(&mut segments, b"ALLPINCOUNT");
+                        ensure_segment(&mut segments, b"INDEXINSHEET", b"-1");
+                    }
+                    Some(34) => {
+                        ensure_segment(&mut segments, b"INDEXINSHEET", b"-1");
+                        promote_fraction_only_location(&mut segments);
+                    }
+                    Some(41) => {
+                        if segment_named(&segments, b"NAME", b"Comment") {
+                            ensure_segment(&mut segments, b"INDEXINSHEET", b"-1");
+                        }
+                        promote_fraction_only_location(&mut segments);
+                    }
+                    Some(44) => {
+                        implementation_list_index = Some(output_index);
+                    }
+                    Some(45) => {
+                        if let Some(index) = implementation_list_index {
+                            let index = index.to_string();
+                            ensure_segment(&mut segments, b"OWNERINDEX", index.as_bytes());
+                        }
+                        ensure_segment(&mut segments, b"INDEXINSHEET", b"-1");
+                        renumber_model_data_files(&mut segments);
+                        implementation_index = Some(output_index);
+                    }
+                    Some(46) | Some(48) => {
+                        if let Some(index) = implementation_index {
+                            let index = index.to_string();
+                            ensure_segment(&mut segments, b"OWNERINDEX", index.as_bytes());
+                        }
+                    }
+                    _ => {}
+                }
+                output_index += 1;
+                serialize_text_segments(&segments)
+            }
+            1 => {
+                output_index += 1;
+                convert_pin_block(&payload, from, to).unwrap_or(payload)
+            }
+            _ => {
+                output_index += 1;
+                payload
+            }
+        };
+        let word = ((flags as u32) << 24) | new_payload.len() as u32;
+        out.extend_from_slice(&word.to_le_bytes());
+        out.extend_from_slice(&new_payload);
+    }
+    let changed = out != data;
     Ok((out, changed))
 }
 
-/// 规范化一条文本参数块。
-///
-/// 目标为旧版时去掉 `%UTF8%…=` 片段（MinorVersion 1 的 AD 不认识这些键）；
-/// 无论哪一档，`RECORD=1` 都按真实库的约定补上 `INDEXINSHEET=-1`、去掉
-/// 更新版本才写出的 `AllPinCount`。返回 `None` 表示无需改动。
-fn normalize_text_block(payload: &[u8], target: AdLibVersion) -> Option<Vec<u8>> {
+fn parse_text_segments(payload: &[u8]) -> Vec<Vec<u8>> {
     let end = payload
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(payload.len());
-    let mut segments: Vec<&[u8]> = payload[..end]
+    payload[..end]
         .split(|byte| *byte == b'|')
         .filter(|segment| !segment.is_empty())
-        .collect();
-    let mut changed = false;
-    if target == AdLibVersion::Legacy {
-        let before = segments.len();
-        segments.retain(|segment| !segment_key(segment).is_some_and(is_utf8_companion_key));
-        changed |= segments.len() != before;
-    }
-    let is_component_record = segments
-        .iter()
-        .any(|segment| segment_value(segment, b"RECORD").is_some_and(|value| value == b"1"));
-    if is_component_record {
-        let before = segments.len();
-        segments.retain(|segment| {
-            !segment_key(segment).is_some_and(|key| key.eq_ignore_ascii_case(b"ALLPINCOUNT"))
-        });
-        changed |= segments.len() != before;
-        let has_index = segments.iter().any(|segment| {
-            segment_key(segment).is_some_and(|key| key.eq_ignore_ascii_case(b"INDEXINSHEET"))
-        });
-        if !has_index {
-            segments.push(b"INDEXINSHEET=-1");
-            changed = true;
-        }
-    }
-    if !changed {
-        return None;
-    }
-    let mut out = Vec::with_capacity(payload.len() + 16);
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn serialize_text_segments(segments: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
     for segment in segments {
         out.push(b'|');
         out.extend_from_slice(segment);
     }
     out.push(0);
-    Some(out)
+    out
+}
+
+fn has_segment(segments: &[Vec<u8>], key: &[u8]) -> bool {
+    segments
+        .iter()
+        .any(|segment| segment_key(segment).is_some_and(|name| name.eq_ignore_ascii_case(key)))
+}
+
+fn record_number(segments: &[Vec<u8>]) -> Option<u32> {
+    let value = segments
+        .iter()
+        .find_map(|segment| segment_value(segment, b"RECORD"))?;
+    std::str::from_utf8(value).ok()?.trim().parse().ok()
+}
+
+fn remove_segment(segments: &mut Vec<Vec<u8>>, key: &[u8]) {
+    segments
+        .retain(|segment| !segment_key(segment).is_some_and(|name| name.eq_ignore_ascii_case(key)));
+}
+
+fn ensure_segment(segments: &mut Vec<Vec<u8>>, key: &[u8], value: &[u8]) {
+    if !has_segment(segments, key) {
+        let mut segment = key.to_vec();
+        segment.push(b'=');
+        segment.extend_from_slice(value);
+        segments.push(segment);
+    }
+}
+
+fn segment_named(segments: &[Vec<u8>], key: &[u8], value: &[u8]) -> bool {
+    segments.iter().any(|segment| {
+        segment_value(segment, key).is_some_and(|found| found.eq_ignore_ascii_case(value))
+    })
+}
+
+/// seex 以前把定位文本的坐标值写进了 `_FRAC` 字段（例如 `LOCATION.X_FRAC=-5`），
+/// 真实 AD 库写的是整数部分 `LOCATION.X=-5`。只在整数部分缺失时迁移。
+fn promote_fraction_only_location(segments: &mut [Vec<u8>]) {
+    for (fractional, integer) in [
+        (b"LOCATION.X_FRAC".as_slice(), b"LOCATION.X".as_slice()),
+        (b"LOCATION.Y_FRAC".as_slice(), b"LOCATION.Y".as_slice()),
+    ] {
+        if has_segment(segments, integer) {
+            continue;
+        }
+        for segment in segments.iter_mut() {
+            let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                continue;
+            };
+            if segment[..equals].eq_ignore_ascii_case(fractional) {
+                let value = segment[equals + 1..].to_vec();
+                let mut replacement = integer.to_vec();
+                replacement.push(b'=');
+                replacement.extend_from_slice(&value);
+                *segment = replacement;
+                break;
+            }
+        }
+    }
+}
+
+/// 把 `MODELDATAFILEKINDn` / `MODELDATAFILEENTITYn` 重新编号为 0, 1, …。
+/// 真实 AD 库从 0 开始，旧 seex 写的是 1 开始。
+fn renumber_model_data_files(segments: &mut [Vec<u8>]) {
+    for prefix in [
+        b"MODELDATAFILEKIND".as_slice(),
+        b"MODELDATAFILEENTITY".as_slice(),
+    ] {
+        let mut next = 0usize;
+        for segment in segments.iter_mut() {
+            let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                continue;
+            };
+            let key = &segment[..equals];
+            let matches_prefix = key.len() > prefix.len()
+                && key[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && key[prefix.len()..].iter().all(u8::is_ascii_digit);
+            if !matches_prefix {
+                continue;
+            }
+            let value = segment[equals + 1..].to_vec();
+            let mut replacement = prefix.to_vec();
+            replacement.extend_from_slice(next.to_string().as_bytes());
+            replacement.push(b'=');
+            replacement.extend_from_slice(&value);
+            *segment = replacement;
+            next += 1;
+        }
+    }
 }
 
 fn segment_key(segment: &[u8]) -> Option<&[u8]> {
@@ -692,6 +820,191 @@ mod tests {
         out
     }
 
+    fn blocks(data: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset + 4 <= data.len() {
+            let header = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+            let flags = (header >> 24) as u8;
+            let length = (header & 0x00FF_FFFF) as usize;
+            offset += 4;
+            out.push((flags, data[offset..offset + length].to_vec()));
+            offset += length;
+        }
+        out
+    }
+
+    fn serialize_blocks(blocks: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (flags, payload) in blocks {
+            let word = ((*flags as u32) << 24) | payload.len() as u32;
+            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    /// 模拟升级前 seex 写出的模型实现数据：没有 OWNERINDEX、坐标写在 `_FRAC`、
+    /// 数据文件编号从 1 开始、引脚标志 0，并固定插入 9 条无主 RECORD=47。
+    fn degrade_implementation_records(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (flags, payload) in blocks(data) {
+            if flags == 1 {
+                let mut payload = payload;
+                payload[13] = 0;
+                out.push((1, payload));
+                continue;
+            }
+            if flags != 0 {
+                out.push((flags, payload));
+                continue;
+            }
+            let mut segments = parse_text_segments(&payload);
+            let record = record_number(&segments);
+            remove_segment(&mut segments, b"OWNERINDEX");
+            match record {
+                Some(1) => {
+                    remove_segment(&mut segments, b"INDEXINSHEET");
+                    segments.push(b"ALLPINCOUNT=2".to_vec());
+                }
+                Some(34) | Some(41) => {
+                    remove_segment(&mut segments, b"INDEXINSHEET");
+                    for segment in segments.iter_mut() {
+                        let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                            continue;
+                        };
+                        let key = &segment[..equals];
+                        if key.eq_ignore_ascii_case(b"LOCATION.X")
+                            || key.eq_ignore_ascii_case(b"LOCATION.Y")
+                        {
+                            let value = segment[equals + 1..].to_vec();
+                            let mut replacement = key.to_vec();
+                            replacement.extend_from_slice(b"_FRAC=");
+                            replacement.extend_from_slice(&value);
+                            *segment = replacement;
+                        }
+                    }
+                }
+                Some(45) => {
+                    remove_segment(&mut segments, b"INDEXINSHEET");
+                    for segment in segments.iter_mut() {
+                        let Some(equals) = segment.iter().position(|byte| *byte == b'=') else {
+                            continue;
+                        };
+                        let key = &segment[..equals];
+                        let new_key = if key.eq_ignore_ascii_case(b"MODELDATAFILEKIND0") {
+                            Some(b"MODELDATAFILEKIND1".as_slice())
+                        } else if key.eq_ignore_ascii_case(b"MODELDATAFILEENTITY0") {
+                            Some(b"MODELDATAFILEENTITY1".as_slice())
+                        } else {
+                            None
+                        };
+                        if let Some(new_key) = new_key {
+                            let value = segment[equals + 1..].to_vec();
+                            let mut replacement = new_key.to_vec();
+                            replacement.push(b'=');
+                            replacement.extend_from_slice(&value);
+                            *segment = replacement;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            out.push((0, serialize_text_segments(&segments)));
+            if record == Some(46) {
+                for number in 1..=9 {
+                    out.push((
+                        0,
+                        format!(
+                            "|RECORD=47|DESINTF={number}|DESIMPCOUNT=1|DESIMP0={number}|ISTRIVIAL=T|UNIQUEID=ABCDEFGH"
+                        )
+                        .into_bytes(),
+                    ));
+                }
+            }
+        }
+        serialize_blocks(&out)
+    }
+
+    #[test]
+    fn conversion_repairs_old_seex_implementation_records() {
+        let metadata = SchlibMetadata {
+            footprint_model_name: Some("MYFP".to_string()),
+            footprint_library_file: Some("Lib.PcbLib".to_string()),
+            ..SchlibMetadata::default()
+        };
+        let component =
+            build_component_from_payload_with_metadata(&fixture_payload(), "TEST", &metadata)
+                .unwrap();
+        let canonical = component.schlib_data_bytes();
+        let old = degrade_implementation_records(&canonical);
+        assert_ne!(old, canonical);
+
+        let (fixed, changed) =
+            reencode_component_data(&old, AdLibVersion::Modern, AdLibVersion::Modern).unwrap();
+        assert!(changed);
+        let mut list_index = None;
+        let mut implementation_index = None;
+        for (index, (flags, payload)) in blocks(&fixed).iter().enumerate() {
+            if *flags == 1 {
+                assert_eq!(payload[13], 1, "pin flag must be normalized");
+                continue;
+            }
+            if *flags != 0 {
+                continue;
+            }
+            let segments = parse_text_segments(payload);
+            match record_number(&segments) {
+                Some(47) => panic!("ownerless RECORD=47 must be removed"),
+                Some(44) => list_index = Some(index),
+                Some(45) => {
+                    assert!(has_segment(&segments, b"MODELDATAFILEKIND0"));
+                    assert!(has_segment(&segments, b"MODELDATAFILEENTITY0"));
+                    assert!(!has_segment(&segments, b"MODELDATAFILEKIND1"));
+                    assert!(has_segment(&segments, b"INDEXINSHEET"));
+                    let owner = segments
+                        .iter()
+                        .find_map(|segment| segment_value(segment, b"OWNERINDEX"))
+                        .expect("45 needs OWNERINDEX");
+                    assert_eq!(
+                        std::str::from_utf8(owner).unwrap(),
+                        list_index.expect("44 must come first").to_string()
+                    );
+                    implementation_index = Some(index);
+                }
+                Some(46) | Some(48) => {
+                    let owner = segments
+                        .iter()
+                        .find_map(|segment| segment_value(segment, b"OWNERINDEX"))
+                        .expect("46/48 need OWNERINDEX");
+                    assert_eq!(
+                        std::str::from_utf8(owner).unwrap(),
+                        implementation_index
+                            .expect("45 must come first")
+                            .to_string()
+                    );
+                }
+                Some(1) => {
+                    assert!(has_segment(&segments, b"INDEXINSHEET"));
+                    assert!(!has_segment(&segments, b"ALLPINCOUNT"));
+                }
+                Some(34) | Some(41) => {
+                    assert!(has_segment(&segments, b"LOCATION.X"));
+                    assert!(!has_segment(&segments, b"LOCATION.X_FRAC"));
+                }
+                _ => {}
+            }
+        }
+        assert!(list_index.is_some(), "RECORD=44 must exist");
+        assert!(implementation_index.is_some(), "RECORD=45 must exist");
+
+        // Normalizing an already-normalized library changes nothing.
+        let (again, changed_again) =
+            reencode_component_data(&fixed, AdLibVersion::Modern, AdLibVersion::Modern).unwrap();
+        assert!(!changed_again);
+        assert_eq!(again, fixed);
+    }
+
     #[test]
     fn version_ids_round_trip() {
         for version in AdLibVersion::ALL {
@@ -911,6 +1224,12 @@ mod tests {
                 r"E:\$RECYCLE.BIN\S-1-5-21-3506580605-2032628475-967268222-1001\$R45EGRI.SchLib",
                 AdLibVersion::Modern,
             ),
+            // The export the user reported as crashing AD 16 (seex 7.4.x):
+            // ownerless RECORD=47 mappings and missing OWNERINDEX links.
+            (
+                r"E:\MyDesktop\Desktop\21140102_A.SchLib",
+                AdLibVersion::Modern,
+            ),
         ];
         for (source, expected) in samples {
             let source = Path::new(source);
@@ -946,6 +1265,11 @@ mod tests {
                     assert!(
                         pins_normalized(&record.data),
                         "pin flag byte not normalized in {}",
+                        record.name
+                    );
+                    assert!(
+                        implementation_records_valid(&record.data),
+                        "implementation ownership invalid in {}",
                         record.name
                     );
                     // Every pin the converter rewrites must parse in the
@@ -997,6 +1321,58 @@ mod tests {
             offset += 4 + payload.len();
             if flags == 1 && pin_strings(payload).is_some() && payload[13] != 1 {
                 return false;
+            }
+        }
+        true
+    }
+
+    /// 44 拥有 45；每个 45 拥有它的 46 与 48；不允许出现没有 OWNERINDEX 的 47。
+    fn implementation_records_valid(data: &[u8]) -> bool {
+        let mut list_index: Option<usize> = None;
+        let mut implementation_index: Option<usize> = None;
+        for (index, (flags, payload)) in blocks(data).iter().enumerate() {
+            if *flags != 0 {
+                continue;
+            }
+            let segments = parse_text_segments(payload);
+            match record_number(&segments) {
+                Some(44) => list_index = Some(index),
+                Some(45) => {
+                    let Some(owner) = segments
+                        .iter()
+                        .find_map(|s| segment_value(s, b"OWNERINDEX"))
+                    else {
+                        return false;
+                    };
+                    if std::str::from_utf8(owner).ok()
+                        != list_index.map(|i| i.to_string()).as_deref()
+                    {
+                        return false;
+                    }
+                    implementation_index = Some(index);
+                }
+                Some(46) | Some(48) => {
+                    let Some(owner) = segments
+                        .iter()
+                        .find_map(|s| segment_value(s, b"OWNERINDEX"))
+                    else {
+                        return false;
+                    };
+                    if std::str::from_utf8(owner).ok()
+                        != implementation_index.map(|i| i.to_string()).as_deref()
+                    {
+                        return false;
+                    }
+                }
+                Some(47) => {
+                    if !segments
+                        .iter()
+                        .any(|s| segment_value(s, b"OWNERINDEX").is_some())
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
             }
         }
         true
